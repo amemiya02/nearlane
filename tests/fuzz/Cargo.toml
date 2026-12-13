@@ -1,0 +1,31 @@
+[package]
+name = "nearlane-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+nearlane-proto = { path = "../../crates/nearlane-proto" }
+nearlane-storage = { path = "../../crates/nearlane-storage" }
+
+[[bin]]
+name = "fuzz_frame_decoder"
+path = "fuzz_targets/fuzz_frame_decoder.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_manifest_parser"
+path = "fuzz_targets/fuzz_manifest_parser.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_path_rules"
+path = "fuzz_targets/fuzz_path_rules.rs"
+test = false
+doc = false

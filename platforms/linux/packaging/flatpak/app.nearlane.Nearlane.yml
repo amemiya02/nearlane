@@ -1,0 +1,33 @@
+# Flatpak Capability-Restricted Edition Manifest (§4.1, D10)
+# Note: Flatpak sandbox cannot install systemd --user units, Nautilus/Dolphin extensions,
+# or create Wi-Fi hotspots. Uses XDG Background Portal for autostart and Document Portal (degraded commit).
+id: app.nearlane.Nearlane
+runtime: org.gnome.Platform
+runtime-version: '49'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: nearlane-linux
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --talk-name=org.freedesktop.Avahi
+  - --talk-name=org.freedesktop.portal.Background
+  - --talk-name=org.freedesktop.secrets
+  - --filesystem=xdg-download/Nearlane:create
+modules:
+  - name: nearlane
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --manifest-path Cargo.toml -p nearlane-daemon
+      - cargo build --release --manifest-path platforms/linux/Cargo.toml
+      - install -Dm755 target/release/nearlaned /app/bin/nearlaned
+      - install -Dm755 target/release/nearlane /app/bin/nearlane
+      - install -Dm755 platforms/linux/target/release/nearlane-linux /app/bin/nearlane-linux
+      - install -Dm644 platforms/linux/packaging/app.nearlane.Nearlane.desktop /app/share/applications/app.nearlane.Nearlane.desktop
+    sources:
+      - type: dir
+        path: ../../..

@@ -1,0 +1,166 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+jobs:
+  resolve-version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+  linux-x86_64:
+    needs: resolve-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install GTK4 & Libadwaita dev headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev pkg-config
+      - name: Build Linux x86_64 release binaries & GTK4 client
+        run: |
+          cargo build --release -p nearlane-daemon -p nearlane-ipc -p nearlane-thumb
+          cargo build --release --manifest-path platforms/linux/Cargo.toml
+      - name: Package & upload Linux x86_64 tarball
+        run: |
+          VER="${{ needs.resolve-version.outputs.version }}"
+          TAG="${{ needs.resolve-version.outputs.tag }}"
+          STAGE="nearlane-${VER}-linux-x86_64"
+          mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/share"
+          cp target/release/nearlaned target/release/nearlane target/release/nearlane-thumb "$STAGE/bin/"
+          cp platforms/linux/target/release/nearlane-linux "$STAGE/bin/"
+          cp target/release/libnearlane_ipc.so "$STAGE/lib/"
+          cp -r platforms/linux/packaging platforms/linux/extensions "$STAGE/share/"
+          cp LICENSE README.md README.zh-CN.md "$STAGE/"
+          TAR="Nearlane-${VER}-linux-x86_64.tar.gz"
+          tar -czf "$TAR" "$STAGE"
+          gh release upload "$TAG" "$TAR" --clobber
+
+  linux-arm64:
+    needs: resolve-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - name: Install ARM64 cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu cmake
+      - name: Cross-compile Linux ARM64 release binaries
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+        run: cargo build --release --target aarch64-unknown-linux-gnu -p nearlane-daemon -p nearlane-ipc -p nearlane-thumb
+      - name: Package & upload Linux ARM64 tarball
+        run: |
+          VER="${{ needs.resolve-version.outputs.version }}"
+          TAG="${{ needs.resolve-version.outputs.tag }}"
+          STAGE="nearlane-${VER}-linux-arm64"
+          mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/share"
+          cp target/aarch64-unknown-linux-gnu/release/nearlaned "$STAGE/bin/"
+          cp target/aarch64-unknown-linux-gnu/release/nearlane "$STAGE/bin/"
+          cp target/aarch64-unknown-linux-gnu/release/nearlane-thumb "$STAGE/bin/"
+          cp target/aarch64-unknown-linux-gnu/release/libnearlane_ipc.so "$STAGE/lib/"
+          cp -r platforms/linux/packaging platforms/linux/extensions "$STAGE/share/"
+          cp LICENSE README.md README.zh-CN.md "$STAGE/"
+          TAR="Nearlane-${VER}-linux-arm64.tar.gz"
+          tar -czf "$TAR" "$STAGE"
+          gh release upload "$TAG" "$TAR" --clobber
+
+  windows-x64:
+    needs: resolve-version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Rust daemon, CLI, thumb & C ABI DLL
+        run: cargo build --release -p nearlane-daemon -p nearlane-ipc -p nearlane-thumb
+      - name: Build C++23 Agent & IExplorerCommand Shell Extension
+        run: |
+          cmake -S platforms/windows/Nearlane.Agent -B build/win-agent -A x64
+          cmake --build build/win-agent --config Release
+          cmake -S platforms/windows/Nearlane.ShellExt -B build/win-shellext -A x64
+          cmake --build build/win-shellext --config Release
+      - name: Package & upload Windows x64 zip
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.resolve-version.outputs.version }}"
+          $tag = "${{ needs.resolve-version.outputs.tag }}"
+          $stage = "nearlane-$ver-windows-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/nearlaned.exe, target/release/nearlane.exe, target/release/nearlane-thumb.exe, target/release/nearlane_ipc.dll $stage/
+          Copy-Item build/win-agent/Release/Nearlane.Agent.exe $stage/
+          Copy-Item build/win-shellext/Release/Nearlane.ShellExt.dll $stage/
+          Copy-Item platforms/windows/Nearlane.ShellExt/AppxManifest.xml, platforms/windows/Nearlane.ShellExt/install-win10-verb-and-firewall.ps1 $stage/
+          Copy-Item platforms/windows/Nearlane.App/Assets/Nearlane.ico $stage/
+          Copy-Item LICENSE, README.md, README.zh-CN.md $stage/
+          $zip = "Nearlane-$ver-windows-x64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+          gh release upload $tag $zip --clobber
+
+  android-apk:
+    needs: resolve-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Build Rust nearlane-ffi JNI library (arm64-v8a)
+        run: |
+          NDK_BIN=$(find "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt" -maxdepth 2 -name bin | head -n 1)
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android30-clang"
+          export CXX_aarch64_linux_android="$NDK_BIN/aarch64-linux-android30-clang++"
+          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android30-clang"
+          cargo build --release --target aarch64-linux-android -p nearlane-ffi
+          mkdir -p platforms/android/app/src/main/jniLibs/arm64-v8a
+          cp target/aarch64-linux-android/release/libnearlane_ffi.so platforms/android/app/src/main/jniLibs/arm64-v8a/
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14'
+      - name: Build Android APK
+        working-directory: platforms/android
+        run: gradle assembleDebug assembleRelease
+      - name: Upload Android APK to release
+        run: |
+          VER="${{ needs.resolve-version.outputs.version }}"
+          TAG="${{ needs.resolve-version.outputs.tag }}"
+          APK_SRC=$(ls platforms/android/app/build/outputs/apk/release/*.apk 2>/dev/null | head -n 1)
+          if [ -z "$APK_SRC" ]; then
+            APK_SRC=$(ls platforms/android/app/build/outputs/apk/debug/*.apk | head -n 1)
+          fi
+          cp "$APK_SRC" "Nearlane-${VER}-android.apk"
+          gh release upload "$TAG" "Nearlane-${VER}-android.apk" --clobber

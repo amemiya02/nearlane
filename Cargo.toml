@@ -1,0 +1,121 @@
+[workspace]
+resolver = "3"
+members = [
+    "xtask",
+    "crates/nearlane-proto",
+    "crates/nearlane-identity",
+    "crates/nearlane-discovery",
+    "crates/nearlane-transport",
+    "crates/nearlane-storage",
+    "crates/nearlane-core",
+    "crates/nearlane-ipc",
+    "crates/nearlane-daemon",
+    "crates/nearlane-ffi",
+    "crates/nearlane-thumb",
+    "crates/nearlane-updater",
+    "crates/nearlane-compat-ls",
+    "crates/nearlane-webportal",
+    "tests/egress-audit",
+    "tests/compat",
+    "tests/powerloss",
+    "tests/netns-chaos",
+    "tests/interop-localsend",
+]
+exclude = [
+    "platforms/linux",
+    "tests/fuzz",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/nearlane/nearlane"
+authors = ["Nearlane Contributors"]
+
+[workspace.dependencies]
+# Internal crates
+nearlane-proto = { path = "crates/nearlane-proto" }
+nearlane-identity = { path = "crates/nearlane-identity" }
+nearlane-discovery = { path = "crates/nearlane-discovery" }
+nearlane-transport = { path = "crates/nearlane-transport" }
+nearlane-storage = { path = "crates/nearlane-storage" }
+nearlane-core = { path = "crates/nearlane-core" }
+nearlane-ipc = { path = "crates/nearlane-ipc" }
+nearlane-daemon = { path = "crates/nearlane-daemon" }
+nearlane-ffi = { path = "crates/nearlane-ffi" }
+nearlane-thumb = { path = "crates/nearlane-thumb" }
+nearlane-updater = { path = "crates/nearlane-updater" }
+nearlane-compat-ls = { path = "crates/nearlane-compat-ls" }
+nearlane-webportal = { path = "crates/nearlane-webportal" }
+
+# Serialization & encoding
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+postcard = { version = "1.1", features = ["alloc"] }
+base64 = "0.22"
+hex = "0.4"
+
+# Crypto & TLS
+blake3 = "1.8"
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
+rand = "0.8"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "x509-parser"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-pki-types = "1.14"
+aws-lc-rs = "1.18"
+x509-parser = "0.17"
+zeroize = { version = "1.8", features = ["derive"] }
+chacha20poly1305 = "0.10"
+
+# Transport & networking
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+quinn-proto = "0.11"
+socket2 = { version = "0.6", features = ["all"] }
+if-addrs = "0.15"
+
+# Async & concurrency
+tokio = { version = "1.52", features = ["full"] }
+bytes = "1.10"
+futures-util = "0.3"
+parking_lot = "0.12"
+dashmap = "6.1"
+
+# Storage & database
+redb = "2.6"
+filetime = "0.2"
+libc = "0.2"
+unicode-normalization = "0.1"
+dirs = "6.0"
+
+# CLI, logging & error handling
+clap = { version = "4.6", features = ["derive", "env"] }
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+time = { version = "0.3", features = ["formatting", "macros"] }
+
+# Localization (Fluent)
+fluent-bundle = "0.16"
+fluent-syntax = "0.12"
+unic-langid = "0.9"
+
+# Imaging (pure Rust JPEG for isolated nearlane-thumb)
+jpeg-decoder = "0.3"
+jpeg-encoder = "0.6"
+
+# Local HTTP servers (ONLY for nearlane-webportal & nearlane-compat-ls; LAN-only)
+axum = "0.8"
+hyper = { version = "1.11", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+http-body-util = "0.1"
+
+# Testing
+tempfile = "3.20"
+proptest = "1.6"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

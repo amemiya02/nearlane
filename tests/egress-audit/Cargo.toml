@@ -1,0 +1,11 @@
+[package]
+name = "nearlane-egress-audit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nearlane-discovery.workspace = true
+nearlane-identity.workspace = true
+nearlane-updater.workspace = true
+serde_json.workspace = true

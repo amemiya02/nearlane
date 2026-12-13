@@ -1,0 +1,23 @@
+[package]
+name = "nearlane-compat-ls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+blake3.workspace = true
+hex.workspace = true
+nearlane-identity.workspace = true
+nearlane-proto.workspace = true
+nearlane-storage.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

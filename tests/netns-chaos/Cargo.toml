@@ -1,0 +1,19 @@
+[package]
+name = "nearlane-netns-chaos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+nearlane-core.workspace = true
+nearlane-daemon.workspace = true
+nearlane-identity.workspace = true
+nearlane-ipc.workspace = true
+nearlane-proto.workspace = true
+nearlane-storage.workspace = true
+nearlane-transport.workspace = true
+parking_lot.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

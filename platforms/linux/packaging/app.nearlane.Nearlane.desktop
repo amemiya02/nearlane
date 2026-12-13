@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Nearlane
+Name[zh_CN]=Nearlane 近场直传
+Comment=Zero-account, offline near-field file transfer
+Comment[zh_CN]=零账号、离线近场直连的文件流转工具
+Exec=nearlane-linux
+Icon=app.nearlane.Nearlane
+Terminal=false
+Categories=Network;FileTransfer;GTK;
+StartupNotify=true

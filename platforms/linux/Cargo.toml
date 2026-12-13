@@ -1,0 +1,13 @@
+[package]
+name = "nearlane-linux"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+gtk4 = { version = "0.9", features = ["v4_14"] }
+libadwaita = { version = "0.7", features = ["v1_5"] }
+nearlane-core = { path = "../../crates/nearlane-core" }
+nearlane-discovery = { path = "../../crates/nearlane-discovery" }
+nearlane-ipc = { path = "../../crates/nearlane-ipc" }
+tokio = { version = "1.52", features = ["rt-multi-thread", "macros"] }

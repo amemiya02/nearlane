@@ -1,0 +1,13 @@
+[package]
+name = "nearlane-interop-localsend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nearlane-compat-ls.workspace = true
+nearlane-identity.workspace = true
+parking_lot.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

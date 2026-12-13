@@ -1,0 +1,21 @@
+[package]
+name = "nearlane-identity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+blake3.workspace = true
+hex.workspace = true
+nearlane-proto.workspace = true
+p256.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+x509-parser.workspace = true
+zeroize.workspace = true

@@ -1,0 +1,1173 @@
+//! `NearlaneEngine` — Unified Core Runtime Orchestrating Discovery, Pairing, Transfers,
+//! Fleet Roster Sync, Guest Approval Queue, Offline Queue, and Diagnostics.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use nearlane_discovery::{
+    DiscoveredPeer, DiscoveryConfig, InterfaceFilter, MdnsService, UnicastProbeCache,
+    VisibilityMode, candidate_socket_addrs,
+};
+use nearlane_identity::{
+    DeviceId, FleetMember, FleetRoster, GuestIdentityManager, IdentitySigner, KeyStorageKind,
+    PairingWindow, QrPairingPayload, SoftwareIdentityKey, SpkiHash, TrustPolicy, now_unix_ms,
+};
+use nearlane_proto::{
+    ALPN_PAIR, ALPN_TRANSFER, MAX_CONTROL_FRAME_BYTES, PairConfirm, PairHello, PairProof,
+    SessionOffer, WireFrame, caps, pair_mode, read_envelope_async, verdict_code,
+    write_envelope_async,
+};
+use nearlane_storage::recover_staging_dirs;
+use nearlane_transport::{
+    EndpointTuning, IncomingConnectionKind, MultiPathLink, OfferDecision, ReceiveOutcome,
+    SendResult, TransferProgressEvent, classify_incoming_connection, create_client_endpoint,
+    create_server_endpoint, export_sas_code, peer_spki_from_connection, prepare_files_for_send,
+    prepare_text_for_send, receive_transfer_session, send_transfer_session,
+};
+use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tracing::{debug, info, warn};
+
+use crate::CoreError;
+use crate::diagnostics::{
+    ActivePathSummary, LinkDoctorReport, RedactedRingLogger, export_diagnostics_bundle,
+    run_link_doctor,
+};
+use crate::policy::{GUEST_OFFER_TIMEOUT, GuestGatekeeper, ReceiverPolicyConfig};
+use crate::queue::{OfflineQueueItem, QueueItemStatus, SourceFileRef, now_ms};
+use crate::store::{AppSettings, StateStore, TransferHistoryRecord};
+
+/// Structured core event emitted to IPC / FFI / UI subscribers (NO localized prose §10.6).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum CoreEvent {
+    TransferProgress {
+        transfer_id_hex: String,
+        bytes_transferred: u64,
+        total_bytes: u64,
+        entries_completed: u64,
+        total_entries: u64,
+        speed_bytes_per_sec: u64,
+    },
+    TransferCompleted {
+        transfer_id_hex: String,
+        committed_entries: u64,
+        rejected_total: u64,
+        skipped_local: u64,
+    },
+    TextReceived {
+        transfer_id_hex: String,
+        peer_name: String,
+        kind: u16,
+        text: String,
+    },
+    GuestOfferPending {
+        offer_id: String,
+        peer_name: String,
+        peer_spki_hex: String,
+        sas_code: String,
+        total_entries: u64,
+        total_bytes: u64,
+        top_level_names: Vec<String>,
+        has_executable: bool,
+    },
+    FleetMemberAdded {
+        device_name: String,
+        spki_hex: String,
+        introducer_spki_hex: String,
+    },
+    FleetMemberRevoked {
+        spki_hex: String,
+    },
+    OfflineQueueSourceChanged {
+        queue_id: String,
+        path: String,
+    },
+}
+
+/// Pending Guest offer waiting for human accept/decline decision (60s TTL §6.7).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingGuestOfferInfo {
+    pub offer_id: String,
+    pub peer_name: String,
+    pub peer_spki_hex: String,
+    pub sas_code: String,
+    pub total_entries: u64,
+    pub total_bytes: u64,
+    pub top_level_names: Vec<String>,
+    pub has_executable: bool,
+    pub created_at_ms: i64,
+}
+
+struct PendingGuestEntry {
+    info: PendingGuestOfferInfo,
+    peer_spki: SpkiHash,
+    responder: oneshot::Sender<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub data_dir: PathBuf,
+    pub bind_ip: IpAddr,
+    pub listen_port: Option<u16>,
+    pub device_name: Option<String>,
+    pub enable_mdns: bool,
+    pub enable_keepalive: bool,
+    pub space_reserve_bytes: u64,
+}
+
+impl EngineConfig {
+    pub fn default_desktop() -> Self {
+        let data_dir = dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("nearlane");
+        Self {
+            data_dir,
+            bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            listen_port: None,
+            device_name: None,
+            enable_mdns: true,
+            enable_keepalive: true,
+            space_reserve_bytes: nearlane_storage::DEFAULT_SPACE_RESERVE_BYTES,
+        }
+    }
+}
+
+/// Main Nearlane Core Engine shared by `nearlaned` (desktop), `nearlane-ffi` (iOS/Android),
+/// and integration tests.
+pub struct NearlaneEngine {
+    pub data_dir: PathBuf,
+    pub identity: Arc<SoftwareIdentityKey>,
+    pub guest_identity: Arc<GuestIdentityManager>,
+    pub roster: Arc<RwLock<FleetRoster>>,
+    pub settings: Arc<RwLock<AppSettings>>,
+    pub policy: Arc<RwLock<ReceiverPolicyConfig>>,
+    pub unicast_cache: Arc<RwLock<UnicastProbeCache>>,
+    pub store: Arc<StateStore>,
+    pub logger: RedactedRingLogger,
+    pub endpoint: quinn::Endpoint,
+    pub listen_addr: SocketAddr,
+    pub discovery_cfg: Arc<RwLock<DiscoveryConfig>>,
+    mdns: Option<MdnsService>,
+    pairing_window: Arc<Mutex<Option<PairingWindow>>>,
+    guest_gatekeeper: Arc<Mutex<GuestGatekeeper>>,
+    pending_guest_offers: Arc<Mutex<HashMap<String, PendingGuestEntry>>>,
+    active_links: Arc<RwLock<HashMap<[u8; 16], Arc<MultiPathLink>>>>,
+    events_tx: broadcast::Sender<CoreEvent>,
+    space_reserve_bytes: u64,
+}
+
+impl NearlaneEngine {
+    /// Start the engine: loads identity + `redb` store, runs crash/power-loss recovery on
+    /// all delivery roots, starts QUIC server (accepting `nearlane/1` and `nearlane-pair/1`),
+    /// and optionally starts L1 mDNS discovery.
+    pub async fn start(cfg: EngineConfig) -> Result<Arc<Self>, CoreError> {
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        let logger = RedactedRingLogger::open(cfg.data_dir.join("logs"), true)?;
+
+        let key_path = cfg.data_dir.join("identity.p256.key");
+        let identity = Arc::new(SoftwareIdentityKey::load_or_create_file(&key_path)?);
+        let guest_identity = Arc::new(GuestIdentityManager::new());
+
+        let store = Arc::new(StateStore::open(&cfg.data_dir.join("state.redb"))?);
+        let mut settings = store.load_settings()?;
+        if let Some(name) = cfg.device_name {
+            settings.device_name = name;
+        }
+        if let Some(port) = cfg.listen_port {
+            settings.listen_port = port;
+        }
+        store.save_settings(&settings)?;
+
+        let roster = match store.load_roster()? {
+            Some(r) => r,
+            None => {
+                let r = FleetRoster::init_new(identity.as_ref(), settings.device_name.clone())?;
+                store.save_roster(&r)?;
+                r
+            }
+        };
+        let roster = Arc::new(RwLock::new(roster));
+
+        let policy = store.load_policy()?;
+        // §6.1 Recovery on startup across all whitelisted delivery roots!
+        let _ = recover_staging_dirs(&policy.default_root);
+        for dr in &policy.delivery_roots {
+            let _ = recover_staging_dirs(&dr.path);
+        }
+        let policy = Arc::new(RwLock::new(policy));
+
+        let unicast_cache = Arc::new(RwLock::new(store.load_unicast_cache()?));
+        let blocklist = store.load_guest_blocklist()?;
+        let guest_gatekeeper = Arc::new(Mutex::new(GuestGatekeeper::new(blocklist)));
+
+        let tuning = EndpointTuning {
+            enable_keepalive: cfg.enable_keepalive,
+            ..Default::default()
+        };
+
+        // Server accepts Fleet, Guest, and Pairing connections; trust level is classified per-peer SPKI!
+        let bind_addr = SocketAddr::new(cfg.bind_ip, settings.listen_port);
+        let endpoint = create_server_endpoint(
+            bind_addr,
+            identity.clone(),
+            &settings.device_name,
+            TrustPolicy::AcceptAnyP256,
+            vec![ALPN_TRANSFER.to_vec(), ALPN_PAIR.to_vec()],
+            &tuning,
+        )?;
+        let listen_addr = endpoint.local_addr()?;
+
+        let discovery_cfg = Arc::new(RwLock::new(DiscoveryConfig {
+            visibility: settings.visibility,
+            device_name: settings.device_name.clone(),
+            quic_port: listen_addr.port(),
+            allow_vpn: settings.allow_vpn,
+            allow_vm: settings.allow_vm,
+            enable_ble_beacon: settings.enable_ble_beacon,
+        }));
+
+        let mdns = if cfg.enable_mdns {
+            let instance_label = format!("nl-{}", identity.device_id().short_display());
+            match MdnsService::start(
+                instance_label,
+                Arc::clone(&discovery_cfg),
+                Arc::clone(&roster),
+                Arc::clone(&guest_identity),
+            ) {
+                Ok(svc) => Some(svc),
+                Err(e) => {
+                    warn!("mDNS startup failed (falling back to unicast/manual): {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let (events_tx, _) = broadcast::channel(256);
+
+        let engine = Arc::new(Self {
+            data_dir: cfg.data_dir,
+            identity,
+            guest_identity,
+            roster,
+            settings: Arc::new(RwLock::new(settings)),
+            policy,
+            unicast_cache,
+            store,
+            logger,
+            endpoint,
+            listen_addr,
+            discovery_cfg,
+            mdns,
+            pairing_window: Arc::new(Mutex::new(None)),
+            guest_gatekeeper,
+            pending_guest_offers: Arc::new(Mutex::new(HashMap::new())),
+            active_links: Arc::new(RwLock::new(HashMap::new())),
+            events_tx,
+            space_reserve_bytes: cfg.space_reserve_bytes,
+        });
+
+        engine.logger.log_event(
+            "info",
+            "ENGINE_STARTED",
+            &format!("listening on port {}", engine.listen_addr.port()),
+        );
+
+        // Spawn main QUIC accept loop
+        let eng_accept = Arc::clone(&engine);
+        tokio::spawn(async move {
+            eng_accept.run_accept_loop().await;
+        });
+
+        Ok(engine)
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<CoreEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn device_id(&self) -> DeviceId {
+        self.identity.device_id()
+    }
+
+    pub fn spki_hash(&self) -> SpkiHash {
+        self.identity.spki_hash()
+    }
+
+    pub fn key_storage_kind(&self) -> KeyStorageKind {
+        self.identity.storage_kind()
+    }
+
+    /// Open a 120-second QR/SAS pairing window (§5.1) and return the QR URI + remaining seconds.
+    pub fn open_pairing_window(&self) -> QrPairingPayload {
+        let mut hints = candidate_socket_addrs(
+            self.listen_addr.port(),
+            InterfaceFilter {
+                allow_vpn: self.settings.read().allow_vpn,
+                allow_vm: self.settings.read().allow_vm,
+                include_loopback: true,
+            },
+        );
+        if hints.is_empty() {
+            hints.push(self.listen_addr);
+        }
+        let win = PairingWindow::open(self.spki_hash(), hints);
+        let payload = win.payload.clone();
+        *self.pairing_window.lock() = Some(win);
+        self.logger
+            .log_event("info", "PAIR_WINDOW_OPEN", "120s pairing window opened");
+        payload
+    }
+
+    /// Close active pairing window early.
+    pub fn close_pairing_window(&self) {
+        *self.pairing_window.lock() = None;
+    }
+
+    /// Pair with another device using its scanned QR URI (`nearlane://pair?...`) over ALPN `nearlane-pair/1` (§5.1).
+    pub async fn pair_via_qr(
+        &self,
+        qr_uri: &str,
+        override_addr: Option<SocketAddr>,
+    ) -> Result<FleetMember, CoreError> {
+        let payload = QrPairingPayload::parse_uri(qr_uri)?;
+        let target_addr = override_addr
+            .or_else(|| payload.addr_hints.first().copied())
+            .ok_or_else(|| CoreError::Invalid("QR payload contains no reachable address hints".into()))?;
+
+        let tuning = EndpointTuning::default();
+        let client = create_client_endpoint(
+            None,
+            self.identity.clone(),
+            &self.settings.read().device_name,
+            TrustPolicy::PinExact(payload.spki_hash),
+            vec![ALPN_PAIR.to_vec()],
+            &tuning,
+        )?;
+
+        let conn = client
+            .connect(target_addr, "nearlane.local")
+            .map_err(nearlane_transport::TransportError::Connect)?
+            .await
+            .map_err(nearlane_transport::TransportError::Connection)?;
+
+        let (peer_spki_der, peer_spki_hash) = peer_spki_from_connection(&conn)?;
+        if peer_spki_hash != payload.spki_hash {
+            return Err(CoreError::Invalid("peer SPKI does not match QR pin".into()));
+        }
+
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(nearlane_transport::TransportError::Connection)?;
+
+        let hello = PairHello {
+            proto_major: nearlane_proto::PROTO_MAJOR,
+            proto_minor: nearlane_proto::PROTO_MINOR,
+            mode: pair_mode::QR_PINNED,
+            device_name: self.settings.read().device_name.clone(),
+        };
+        write_envelope_async(
+            &mut send,
+            nearlane_proto::frame_type::PAIR_HELLO,
+            &hello,
+            MAX_CONTROL_FRAME_BYTES,
+        )
+        .await?;
+
+        let peer_hello_raw = read_envelope_async(&mut recv, MAX_CONTROL_FRAME_BYTES)
+            .await?
+            .ok_or(nearlane_proto::ProtoError::UnexpectedEof)?;
+        let WireFrame::PairHello(peer_hello) = WireFrame::decode(peer_hello_raw)? else {
+            return Err(CoreError::Invalid("expected PairHello".into()));
+        };
+
+        // Present the 128-bit one-time token inside the pinned TLS 1.3 tunnel (§5.1)
+        let proof = PairProof {
+            one_time_token: payload.one_time_token,
+            accepted: true,
+        };
+        write_envelope_async(
+            &mut send,
+            nearlane_proto::frame_type::PAIR_PROOF,
+            &proof,
+            MAX_CONTROL_FRAME_BYTES,
+        )
+        .await?;
+
+        let confirm_raw = read_envelope_async(&mut recv, MAX_CONTROL_FRAME_BYTES)
+            .await?
+            .ok_or(nearlane_proto::ProtoError::UnexpectedEof)?;
+        let WireFrame::PairConfirm(confirm) = WireFrame::decode(confirm_raw)? else {
+            return Err(CoreError::Invalid("expected PairConfirm".into()));
+        };
+        if !confirm.accepted {
+            return Err(CoreError::Invalid("pairing rejected by peer".into()));
+        }
+
+        // Absorb introducer's Fleet roster and presence key
+        {
+            let mut roster = self.roster.write();
+            if let Some(ref ru) = confirm.roster_update {
+                roster.apply_roster_update(ru, Some(peer_spki_hash))?;
+            }
+            if let Some(ref pk) = confirm.presence_key {
+                roster.apply_presence_key_update(pk, Some(peer_spki_hash))?;
+            }
+            if !roster.is_trusted_member(&peer_spki_hash) {
+                roster.introduce_member(
+                    self.identity.as_ref(),
+                    peer_spki_der.clone(),
+                    peer_hello.device_name.clone(),
+                )?;
+            }
+            self.store.save_roster(&roster)?;
+        }
+
+        let member = self
+            .roster
+            .read()
+            .members
+            .get(&peer_spki_hash)
+            .cloned()
+            .ok_or_else(|| CoreError::Invalid("paired member missing from roster".into()))?;
+        let _ = self.events_tx.send(CoreEvent::FleetMemberAdded {
+            device_name: member.device_name.clone(),
+            spki_hex: member.spki_hash.to_hex(),
+            introducer_spki_hex: member.introducer_spki_hash.to_hex(),
+        });
+        self.logger
+            .log_event("info", "PAIR_SUCCESS", &format!("paired peer {}", peer_spki_hash.device_id().short_display()));
+
+        conn.close(0u32.into(), b"paired");
+        Ok(member)
+    }
+
+    /// Revoke a Fleet member, rotating Fleet presence key immediately (§5.1).
+    pub fn revoke_fleet_member(&self, target: SpkiHash) -> Result<(), CoreError> {
+        {
+            let mut roster = self.roster.write();
+            roster.revoke_member(self.identity.as_ref(), target)?;
+            self.store.save_roster(&roster)?;
+        }
+        self.unicast_cache.write().remove_peer(&target);
+        let _ = self.store.save_unicast_cache(&self.unicast_cache.read());
+        let _ = self.events_tx.send(CoreEvent::FleetMemberRevoked {
+            spki_hex: target.to_hex(),
+        });
+        Ok(())
+    }
+
+    /// Update visibility mode and push change to live discovery config.
+    pub fn set_visibility(&self, mode: VisibilityMode) -> Result<(), CoreError> {
+        self.settings.write().visibility = mode;
+        self.discovery_cfg.write().visibility = mode;
+        self.store.save_settings(&self.settings.read())?;
+        Ok(())
+    }
+
+    pub fn discovered_peers(&self) -> Vec<DiscoveredPeer> {
+        self.mdns
+            .as_ref()
+            .map(|m| m.snapshot())
+            .unwrap_or_default()
+    }
+
+    pub fn fleet_members(&self) -> Vec<FleetMember> {
+        self.roster
+            .read()
+            .active_members()
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn pending_guest_offers(&self) -> Vec<PendingGuestOfferInfo> {
+        self.pending_guest_offers
+            .lock()
+            .values()
+            .map(|e| e.info.clone())
+            .collect()
+    }
+
+    /// Accept or decline a pending Guest transfer offer (§1.4, §6.7).
+    pub fn respond_guest_offer(
+        &self,
+        offer_id: &str,
+        accept: bool,
+        block_peer: bool,
+    ) -> Result<(), CoreError> {
+        let entry = self
+            .pending_guest_offers
+            .lock()
+            .remove(offer_id)
+            .ok_or_else(|| CoreError::Invalid(format!("unknown or expired offer '{offer_id}'")))?;
+        if block_peer {
+            let mut gk = self.guest_gatekeeper.lock();
+            gk.block_peer(entry.peer_spki);
+            let _ = self.store.save_guest_blocklist(&gk.blocked_list());
+        }
+        self.guest_gatekeeper.lock().release_offer(&entry.peer_spki);
+        let _ = entry.responder.send(accept);
+        Ok(())
+    }
+
+    /// Send local files/directories to a target peer address (`fleet_pin` enforces Fleet SPKI pinning).
+    pub async fn send_files(
+        &self,
+        target_addr: SocketAddr,
+        fleet_pin: Option<SpkiHash>,
+        paths: Vec<PathBuf>,
+        follow_symlinks: bool,
+    ) -> Result<SendResult, CoreError> {
+        let mut transfer_id = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut transfer_id);
+        let prepared = prepare_files_for_send(transfer_id, &paths, follow_symlinks, None)?;
+        self.send_prepared(target_addr, fleet_pin, prepared).await
+    }
+
+    /// Send text payload (no disk write on receiver §5.4).
+    pub async fn send_text(
+        &self,
+        target_addr: SocketAddr,
+        fleet_pin: Option<SpkiHash>,
+        text: String,
+        is_clipboard: bool,
+    ) -> Result<SendResult, CoreError> {
+        let mut transfer_id = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut transfer_id);
+        let prepared = prepare_text_for_send(transfer_id, text, is_clipboard)?;
+        self.send_prepared(target_addr, fleet_pin, prepared).await
+    }
+
+    async fn send_prepared(
+        &self,
+        target_addr: SocketAddr,
+        fleet_pin: Option<SpkiHash>,
+        prepared: nearlane_transport::PreparedTransfer,
+    ) -> Result<SendResult, CoreError> {
+        let is_fleet = fleet_pin.is_some();
+        let signer: Arc<dyn IdentitySigner> = if is_fleet {
+            self.identity.clone()
+        } else {
+            self.guest_identity.current()
+        };
+        let policy = match fleet_pin {
+            Some(pin) => TrustPolicy::PinExact(pin),
+            None => TrustPolicy::AcceptAnyP256,
+        };
+        let tuning = EndpointTuning::default();
+        let local_name = self.settings.read().device_name.clone();
+        let client = create_client_endpoint(
+            None,
+            signer,
+            &local_name,
+            policy,
+            vec![ALPN_TRANSFER.to_vec()],
+            &tuning,
+        )?;
+
+        let conn = client
+            .connect(target_addr, "nearlane.local")
+            .map_err(nearlane_transport::TransportError::Connect)?
+            .await
+            .map_err(nearlane_transport::TransportError::Connection)?;
+
+        let link = MultiPathLink::initiate_primary(
+            conn,
+            local_name,
+            caps::DEFAULT_V1,
+            target_addr.to_string(),
+        )
+        .await?;
+
+        // Propagate Fleet roster if connected to a Fleet member
+        if is_fleet && (link.negotiated_caps & caps::ROSTER_SYNC) != 0 {
+            let ru = self.roster.read().to_wire_update();
+            let _ = link
+                .primary_path()?
+                .send_control(&WireFrame::RosterUpdate(ru))
+                .await;
+        }
+
+        let (ptx, mut prx) = mpsc::unbounded_channel::<TransferProgressEvent>();
+        let ev_tx = self.events_tx.clone();
+        let prog_task = tokio::spawn(async move {
+            let mut last_emit = Instant::now() - Duration::from_millis(200);
+            while let Some(ev) = prx.recv().await {
+                // 10 Hz aggregation (§4.4)
+                if last_emit.elapsed() >= Duration::from_millis(100)
+                    || ev.bytes_transferred >= ev.total_bytes
+                {
+                    let _ = ev_tx.send(CoreEvent::TransferProgress {
+                        transfer_id_hex: hex::encode(ev.transfer_id),
+                        bytes_transferred: ev.bytes_transferred,
+                        total_bytes: ev.total_bytes,
+                        entries_completed: ev.entries_completed,
+                        total_entries: ev.total_entries,
+                        speed_bytes_per_sec: ev.speed_bytes_per_sec,
+                    });
+                    last_emit = Instant::now();
+                }
+            }
+        });
+
+        let result = send_transfer_session(&link, &prepared, Some(ptx)).await;
+        prog_task.abort();
+
+        let send_res = result?;
+        let _ = self.store.append_history(&TransferHistoryRecord {
+            transfer_id_hex: hex::encode(prepared.transfer_id),
+            direction: "send".into(),
+            peer_name: link.peer_device_name.clone(),
+            peer_spki_hex: link.peer_spki_hash.to_hex(),
+            trust_mode: if is_fleet { "fleet".into() } else { "guest".into() },
+            status: "completed".into(),
+            total_bytes: prepared.total_bytes,
+            committed_entries: send_res.ack.committed_entries,
+            rejected_entries: send_res.ack.rejected_total,
+            skipped_entries: send_res.skipped_local,
+            timestamp_ms: now_unix_ms(),
+            dest_path: None,
+        });
+        let _ = self.events_tx.send(CoreEvent::TransferCompleted {
+            transfer_id_hex: hex::encode(prepared.transfer_id),
+            committed_entries: send_res.ack.committed_entries,
+            rejected_total: send_res.ack.rejected_total,
+            skipped_local: send_res.skipped_local,
+        });
+
+        link.close_all(b"done");
+        Ok(send_res)
+    }
+
+    /// Enqueue files into the sender-side offline queue when a Fleet target is offline (§7.1).
+    pub fn enqueue_offline_transfer(
+        &self,
+        target_spki_hash: SpkiHash,
+        target_device_name: String,
+        paths: Vec<PathBuf>,
+    ) -> Result<OfflineQueueItem, CoreError> {
+        let mut transfer_id = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut transfer_id);
+        let mut files = Vec::with_capacity(paths.len());
+        for p in paths {
+            files.push(SourceFileRef::snapshot(p)?);
+        }
+        let item = OfflineQueueItem {
+            id: hex::encode(transfer_id),
+            transfer_id,
+            target_spki_hash,
+            target_device_name,
+            files,
+            created_at_ms: now_ms(),
+            status: QueueItemStatus::Pending,
+        };
+        self.store.save_queue_item(&item)?;
+        Ok(item)
+    }
+
+    /// Attempt to deliver all pending offline queue items targeting `peer_spki` now that it is reachable (§7.1).
+    pub async fn flush_offline_queue_for_peer(
+        &self,
+        peer_spki: SpkiHash,
+        target_addr: SocketAddr,
+    ) -> Result<usize, CoreError> {
+        let items = self.store.list_queue_items()?;
+        let now = now_ms();
+        let mut delivered = 0;
+
+        for mut item in items {
+            if item.target_spki_hash != peer_spki {
+                continue;
+            }
+            if item.is_expired(now) {
+                let _ = self.store.remove_queue_item(&item.id);
+                continue;
+            }
+            if let Err(changed_path) = item.verify_sources() {
+                let path_str = changed_path.to_string_lossy().into_owned();
+                item.status = QueueItemStatus::FailedSourceChanged {
+                    path: path_str.clone(),
+                };
+                let _ = self.store.save_queue_item(&item);
+                let _ = self.events_tx.send(CoreEvent::OfflineQueueSourceChanged {
+                    queue_id: item.id.clone(),
+                    path: path_str,
+                });
+                continue;
+            }
+            let paths: Vec<PathBuf> = item.files.iter().map(|f| f.path.clone()).collect();
+            if self
+                .send_files(target_addr, Some(peer_spki), paths, false)
+                .await
+                .is_ok()
+            {
+                let _ = self.store.remove_queue_item(&item.id);
+                delivered += 1;
+            }
+        }
+        Ok(delivered)
+    }
+
+    pub fn link_doctor_report(&self) -> LinkDoctorReport {
+        let settings = self.settings.read();
+        let active_paths: Vec<ActivePathSummary> = self
+            .active_links
+            .read()
+            .values()
+            .flat_map(|link| {
+                link.live_paths().into_iter().map(|p| {
+                    let m = p.metrics.read();
+                    ActivePathSummary {
+                        interface: m.label.clone(),
+                        kind: "QUIC/mTLS1.3".into(),
+                        rate_bytes_per_sec: m.ema_bytes_per_sec as u64,
+                    }
+                })
+            })
+            .collect();
+        run_link_doctor(
+            self.listen_addr.port(),
+            settings.allow_vpn,
+            settings.allow_vm,
+            self.discovered_peers().len(),
+            active_paths,
+        )
+    }
+
+    pub fn export_diagnostics(&self, out_path: &std::path::Path) -> Result<PathBuf, CoreError> {
+        let doctor = self.link_doctor_report();
+        let p = export_diagnostics_bundle(
+            out_path,
+            env!("CARGO_PKG_VERSION"),
+            &self.device_id().short_display(),
+            &format!("{:?}", self.key_storage_kind()),
+            &doctor,
+            &self.logger,
+        )?;
+        Ok(p)
+    }
+
+    /// Background QUIC connection accept loop dispatching ALPN `nearlane-pair/1` and `nearlane/1`.
+    async fn run_accept_loop(self: Arc<Self>) {
+        while let Some(incoming) = self.endpoint.accept().await {
+            let eng = Arc::clone(&self);
+            tokio::spawn(async move {
+                match incoming.await {
+                    Ok(conn) => {
+                        let alpn = conn
+                            .handshake_data()
+                            .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+                            .and_then(|h| h.protocol);
+                        match alpn.as_deref() {
+                            Some(ALPN_PAIR) => {
+                                if let Err(e) = eng.handle_incoming_pairing(conn).await {
+                                    warn!("pairing session failed: {e}");
+                                }
+                            }
+                            _ => {
+                                if let Err(e) = eng.handle_incoming_transfer_conn(conn).await {
+                                    debug!("transfer connection closed: {e}");
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => debug!("QUIC accept error: {e}"),
+                }
+            });
+        }
+    }
+
+    async fn handle_incoming_pairing(&self, conn: quinn::Connection) -> Result<(), CoreError> {
+        let (peer_spki_der, peer_spki_hash) = peer_spki_from_connection(&conn)?;
+        let (mut send, mut recv) = conn
+            .accept_bi()
+            .await
+            .map_err(nearlane_transport::TransportError::Connection)?;
+
+        let hello_raw = read_envelope_async(&mut recv, MAX_CONTROL_FRAME_BYTES)
+            .await?
+            .ok_or(nearlane_proto::ProtoError::UnexpectedEof)?;
+        let WireFrame::PairHello(peer_hello) = WireFrame::decode(hello_raw)? else {
+            return Err(CoreError::Invalid("expected PairHello".into()));
+        };
+
+        let reply = PairHello {
+            proto_major: nearlane_proto::PROTO_MAJOR,
+            proto_minor: nearlane_proto::PROTO_MINOR,
+            mode: peer_hello.mode,
+            device_name: self.settings.read().device_name.clone(),
+        };
+        write_envelope_async(
+            &mut send,
+            nearlane_proto::frame_type::PAIR_HELLO,
+            &reply,
+            MAX_CONTROL_FRAME_BYTES,
+        )
+        .await?;
+
+        let proof_raw = read_envelope_async(&mut recv, MAX_CONTROL_FRAME_BYTES)
+            .await?
+            .ok_or(nearlane_proto::ProtoError::UnexpectedEof)?;
+        let WireFrame::PairProof(proof) = WireFrame::decode(proof_raw)? else {
+            return Err(CoreError::Invalid("expected PairProof".into()));
+        };
+
+        let verified = {
+            let mut guard = self.pairing_window.lock();
+            match guard.as_mut() {
+                Some(win) => win.verify_token(&proof.one_time_token).is_ok(),
+                None => false,
+            }
+        };
+
+        if !verified {
+            let reject = PairConfirm {
+                accepted: false,
+                roster_update: None,
+                presence_key: None,
+            };
+            let _ = write_envelope_async(
+                &mut send,
+                nearlane_proto::frame_type::PAIR_CONFIRM,
+                &reject,
+                MAX_CONTROL_FRAME_BYTES,
+            )
+            .await;
+            return Err(CoreError::Invalid("pairing token rejected or window closed".into()));
+        }
+
+        // Introduce peer into our Fleet roster & send signed RosterUpdate + PresenceKeyUpdate (§5.1)
+        let (ru, pk, member) = {
+            let mut roster = self.roster.write();
+            let member = roster.introduce_member(
+                self.identity.as_ref(),
+                peer_spki_der,
+                peer_hello.device_name.clone(),
+            )?;
+            self.store.save_roster(&roster)?;
+            (
+                roster.to_wire_update(),
+                roster.current_presence_key_wire(),
+                member,
+            )
+        };
+
+        let confirm = PairConfirm {
+            accepted: true,
+            roster_update: Some(ru),
+            presence_key: Some(pk),
+        };
+        write_envelope_async(
+            &mut send,
+            nearlane_proto::frame_type::PAIR_CONFIRM,
+            &confirm,
+            MAX_CONTROL_FRAME_BYTES,
+        )
+        .await?;
+        let _ = send.finish();
+
+        let _ = self.events_tx.send(CoreEvent::FleetMemberAdded {
+            device_name: member.device_name,
+            spki_hex: member.spki_hash.to_hex(),
+            introducer_spki_hex: member.introducer_spki_hash.to_hex(),
+        });
+        info!(peer = %peer_spki_hash.device_id().short_display(), "accepted QR pairing");
+        // Keep the QUIC connection alive briefly until the peer finishes reading PairConfirm and closes cleanly.
+        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+        Ok(())
+    }
+
+    async fn handle_incoming_transfer_conn(
+        self: &Arc<Self>,
+        conn: quinn::Connection,
+    ) -> Result<(), CoreError> {
+        let remote_label = conn.remote_address().to_string();
+        match classify_incoming_connection(conn).await? {
+            IncomingConnectionKind::Secondary {
+                conn,
+                send,
+                recv,
+                attach,
+            } => {
+                let link_opt = self.active_links.read().get(&attach.link_id).cloned();
+                let Some(link) = link_opt else {
+                    return Err(CoreError::Invalid("PathAttach for unknown link_id".into()));
+                };
+                link.verify_and_accept_secondary(conn, send, recv, &attach, remote_label)?;
+                return Ok(());
+            }
+            IncomingConnectionKind::Primary {
+                conn,
+                mut send,
+                recv,
+                hello,
+                peer_spki_hash,
+                tls_exporter,
+            } => {
+                let reply = nearlane_proto::Hello {
+                    proto_major: nearlane_proto::PROTO_MAJOR,
+                    proto_minor: nearlane_proto::PROTO_MINOR,
+                    caps: caps::DEFAULT_V1,
+                    link_id: hello.link_id,
+                    device_name: self.settings.read().device_name.clone(),
+                };
+                write_envelope_async(
+                    &mut send,
+                    nearlane_proto::frame_type::HELLO,
+                    &reply,
+                    MAX_CONTROL_FRAME_BYTES,
+                )
+                .await?;
+
+                let sas_code = export_sas_code(&conn).unwrap_or_else(|_| "000000".into());
+                let is_fleet = self.roster.read().is_trusted_member(&peer_spki_hash);
+
+                // Assemble MultiPathLink around accepted primary connection
+                let primary_handle = Arc::new(nearlane_transport::PathHandle {
+                    path_id: 0,
+                    connection: conn,
+                    control_send: tokio::sync::Mutex::new(send),
+                    control_recv: tokio::sync::Mutex::new(recv),
+                    tls_exporter,
+                    metrics: RwLock::new(nearlane_transport::PathMetrics::new(0, remote_label)),
+                });
+
+                // Use a minimal link session loop on primary control stream
+                let link = build_accepted_link(
+                    hello.link_id,
+                    peer_spki_hash,
+                    hello.device_name.clone(),
+                    caps::DEFAULT_V1 & hello.caps,
+                    primary_handle,
+                );
+                self.active_links.write().insert(hello.link_id, Arc::clone(&link));
+
+                loop {
+                    let frame = match link.primary_path()?.recv_control().await {
+                        Ok(Some(f)) => f,
+                        _ => break,
+                    };
+                    match frame {
+                        WireFrame::RosterUpdate(ru) if is_fleet => {
+                            let diff = {
+                                let mut r = self.roster.write();
+                                let d = r.apply_roster_update(&ru, None)?;
+                                self.store.save_roster(&r)?;
+                                d
+                            };
+                            for m in diff.added_members {
+                                let _ = self.events_tx.send(CoreEvent::FleetMemberAdded {
+                                    device_name: m.device_name,
+                                    spki_hex: m.spki_hash.to_hex(),
+                                    introducer_spki_hex: m.introducer_spki_hash.to_hex(),
+                                });
+                            }
+                            for rev in diff.revoked_hashes {
+                                let _ = self.events_tx.send(CoreEvent::FleetMemberRevoked {
+                                    spki_hex: rev.to_hex(),
+                                });
+                            }
+                        }
+                        WireFrame::PresenceKeyUpdate(pku) if is_fleet => {
+                            let mut r = self.roster.write();
+                            if r.apply_presence_key_update(&pku, None)? {
+                                self.store.save_roster(&r)?;
+                            }
+                        }
+                        WireFrame::SessionOffer(offer) => {
+                            let decision = self
+                                .evaluate_offer(&offer, is_fleet, peer_spki_hash, &hello.device_name, &sas_code)
+                                .await;
+                            let dest_for_history = match &decision {
+                                OfferDecision::Accept { dest_root, .. } => {
+                                    Some(dest_root.to_string_lossy().into_owned())
+                                }
+                                OfferDecision::Reject { .. } => None,
+                            };
+                            let tid_hex = hex::encode(offer.transfer_id);
+                            let total_bytes = offer.total_bytes;
+
+                            let (ptx, mut prx) = mpsc::unbounded_channel::<TransferProgressEvent>();
+                            let ev_tx = self.events_tx.clone();
+                            let prog_task = tokio::spawn(async move {
+                                let mut last_emit = Instant::now() - Duration::from_millis(200);
+                                while let Some(ev) = prx.recv().await {
+                                    if last_emit.elapsed() >= Duration::from_millis(100)
+                                        || ev.bytes_transferred >= ev.total_bytes
+                                    {
+                                        let _ = ev_tx.send(CoreEvent::TransferProgress {
+                                            transfer_id_hex: hex::encode(ev.transfer_id),
+                                            bytes_transferred: ev.bytes_transferred,
+                                            total_bytes: ev.total_bytes,
+                                            entries_completed: ev.entries_completed,
+                                            total_entries: ev.total_entries,
+                                            speed_bytes_per_sec: ev.speed_bytes_per_sec,
+                                        });
+                                        last_emit = Instant::now();
+                                    }
+                                }
+                            });
+
+                            let outcome =
+                                receive_transfer_session(&link, offer, decision, Some(ptx)).await;
+                            prog_task.abort();
+
+                            match outcome {
+                                Ok(ReceiveOutcome::FilesCommitted(ack)) => {
+                                    let _ = self.store.append_history(&TransferHistoryRecord {
+                                        transfer_id_hex: tid_hex.clone(),
+                                        direction: "receive".into(),
+                                        peer_name: hello.device_name.clone(),
+                                        peer_spki_hex: peer_spki_hash.to_hex(),
+                                        trust_mode: if is_fleet { "fleet".into() } else { "guest".into() },
+                                        status: "completed".into(),
+                                        total_bytes,
+                                        committed_entries: ack.committed_entries,
+                                        rejected_entries: ack.rejected_total,
+                                        skipped_entries: 0,
+                                        timestamp_ms: now_unix_ms(),
+                                        dest_path: dest_for_history,
+                                    });
+                                    let _ = self.events_tx.send(CoreEvent::TransferCompleted {
+                                        transfer_id_hex: tid_hex,
+                                        committed_entries: ack.committed_entries,
+                                        rejected_total: ack.rejected_total,
+                                        skipped_local: 0,
+                                    });
+                                }
+                                Ok(ReceiveOutcome::TextReceived {
+                                    transfer_id,
+                                    kind,
+                                    text,
+                                }) => {
+                                    let _ = self.events_tx.send(CoreEvent::TextReceived {
+                                        transfer_id_hex: hex::encode(transfer_id),
+                                        peer_name: hello.device_name.clone(),
+                                        kind,
+                                        text,
+                                    });
+                                }
+                                Err(e) => {
+                                    warn!(transfer = %tid_hex, error = %e, "receive session failed");
+                                }
+                            }
+                        }
+                        WireFrame::Heartbeat(_) => {}
+                        _ => {}
+                    }
+                }
+
+                self.active_links.write().remove(&hello.link_id);
+                Ok(())
+            }
+        }
+    }
+
+    async fn evaluate_offer(
+        &self,
+        offer: &SessionOffer,
+        is_fleet: bool,
+        peer_spki: SpkiHash,
+        peer_name: &str,
+        sas_code: &str,
+    ) -> OfferDecision {
+        // Guest requires rate-limit admission + manual user approval within 60s (§1.4, §6.7)
+        if !is_fleet {
+            if let Err(vcode) = self.guest_gatekeeper.lock().try_admit_offer(peer_spki) {
+                return OfferDecision::Reject {
+                    verdict_code: vcode,
+                    missing_bytes: 0,
+                };
+            }
+            let offer_id = hex::encode(offer.transfer_id);
+            let has_executable = offer
+                .top_level_names
+                .iter()
+                .any(|n| nearlane_storage::is_executable_filename(n));
+            let info = PendingGuestOfferInfo {
+                offer_id: offer_id.clone(),
+                peer_name: peer_name.to_string(),
+                peer_spki_hex: peer_spki.to_hex(),
+                sas_code: sas_code.to_string(),
+                total_entries: offer.total_entries,
+                total_bytes: offer.total_bytes,
+                top_level_names: offer.top_level_names.clone(),
+                has_executable,
+                created_at_ms: now_unix_ms(),
+            };
+            let (tx, rx) = oneshot::channel();
+            self.pending_guest_offers.lock().insert(
+                offer_id.clone(),
+                PendingGuestEntry {
+                    info: info.clone(),
+                    peer_spki,
+                    responder: tx,
+                },
+            );
+            let _ = self.events_tx.send(CoreEvent::GuestOfferPending {
+                offer_id: info.offer_id,
+                peer_name: info.peer_name,
+                peer_spki_hex: info.peer_spki_hex,
+                sas_code: info.sas_code,
+                total_entries: info.total_entries,
+                total_bytes: info.total_bytes,
+                top_level_names: info.top_level_names,
+                has_executable: info.has_executable,
+            });
+
+            let accepted = match tokio::time::timeout(GUEST_OFFER_TIMEOUT, rx).await {
+                Ok(Ok(yes)) => yes,
+                _ => {
+                    // 60-second auto-decline (§6.7)
+                    self.pending_guest_offers.lock().remove(&offer_id);
+                    self.guest_gatekeeper.lock().release_offer(&peer_spki);
+                    false
+                }
+            };
+            if !accepted {
+                return OfferDecision::Reject {
+                    verdict_code: verdict_code::DECLINED,
+                    missing_bytes: 0,
+                };
+            }
+        }
+
+        let pol = self.policy.read();
+        let (dest_root, conflict_policy, target_mode) =
+            pol.resolve_destination(is_fleet, &offer.top_level_names);
+        let security_policy = pol.security_policy_for_peer(is_fleet, &peer_spki);
+        OfferDecision::Accept {
+            dest_root,
+            private_staging_base: Some(self.data_dir.join("private-staging")),
+            target_mode,
+            conflict_policy,
+            security_policy,
+            space_reserve_bytes: self.space_reserve_bytes,
+        }
+    }
+}
+
+/// Helper constructing an accepted `MultiPathLink` directly from a pre-handshaked `PathHandle`.
+fn build_accepted_link(
+    link_id: [u8; 16],
+    peer_spki_hash: SpkiHash,
+    peer_device_name: String,
+    negotiated_caps: u64,
+    primary: Arc<nearlane_transport::PathHandle>,
+) -> Arc<MultiPathLink> {
+    // Expose constructor on MultiPathLink cleanly
+    MultiPathLink::from_accepted_primary(
+        link_id,
+        peer_spki_hash,
+        peer_device_name,
+        negotiated_caps,
+        primary,
+    )
+}

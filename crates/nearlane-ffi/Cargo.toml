@@ -1,0 +1,19 @@
+[package]
+name = "nearlane-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+hex.workspace = true
+nearlane-core.workspace = true
+nearlane-discovery.workspace = true
+nearlane-identity.workspace = true
+nearlane-proto.workspace = true
+nearlane-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

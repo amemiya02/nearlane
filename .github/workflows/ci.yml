@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 3 * * *'
+
+jobs:
+  rust-core-and-gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: i18n parity, subset & export drift gate
+        run: cargo xtask i18n check && cargo xtask i18n pseudo
+      - name: Full workspace test & egress-audit gates
+        run: cargo test --workspace
+      - name: Build release core binaries & libraries
+        run: cargo build --release -p nearlane-daemon -p nearlane-ipc -p nearlane-ffi -p nearlane-thumb
+
+  linux-gtk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install GTK4 & Libadwaita dev packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev pkg-config
+      - name: Build native Linux GTK4/Libadwaita client
+        run: cargo build --release --manifest-path platforms/linux/Cargo.toml
+
+  windows-core-and-native:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Rust daemon, CLI, thumb & C ABI DLL
+        run: cargo build --release -p nearlane-daemon -p nearlane-ipc -p nearlane-thumb
+      - name: Build C++23 Agent & IExplorerCommand Shell Extension
+        run: |
+          cmake -S platforms/windows/Nearlane.Agent -B build/win-agent -A x64
+          cmake --build build/win-agent --config Release
+          cmake -S platforms/windows/Nearlane.ShellExt -B build/win-shellext -A x64
+          cmake --build build/win-shellext --config Release
+
+  macos-app:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build Rust C ABI & run tests on macOS APFS
+        run: |
+          cargo build -p nearlane-ipc -p nearlane-daemon -p nearlane-thumb
+          cargo test --workspace
+      - name: Build macOS native app, Drop Dock agent, and Share Extension
+        run: |
+          cd platforms/macos
+          xcodegen generate
+          xcodebuild -project Nearlane.xcodeproj -scheme NearlaneApp -configuration Debug -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build
