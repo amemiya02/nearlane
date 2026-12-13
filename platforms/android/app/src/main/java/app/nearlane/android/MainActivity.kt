@@ -42,9 +42,12 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import android.webkit.MimeTypeMap
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.UUID
 import java.util.concurrent.Executors
 
@@ -119,9 +122,24 @@ class MainActivity : ComponentActivity() {
                             val h = NearlaneRuntime.nativeHandle
                             if (h != 0L) {
                                 NearlaneFfiBridge.nativeDismissText(h, transferIdHex)
-                                NearlaneRuntime.refreshFromEngine()
+                                NearlaneRuntime.refreshAndSyncReceived(applicationContext)
                             }
                         }
+                    },
+                    onDismissTransfer = { transferIdHex ->
+                        ioExecutor.execute {
+                            val h = NearlaneRuntime.nativeHandle
+                            if (h != 0L) {
+                                NearlaneFfiBridge.nativeDismissTransfer(h, transferIdHex)
+                                NearlaneRuntime.refreshAndSyncReceived(applicationContext)
+                            }
+                        }
+                    },
+                    onOpenReceivedFile = { filePath ->
+                        openOrShareReceivedFile(filePath, shareOnly = false)
+                    },
+                    onShareReceivedFile = { filePath ->
+                        openOrShareReceivedFile(filePath, shareOnly = true)
                     },
                     onSetVisibility = { mode ->
                         ioExecutor.execute {
@@ -170,12 +188,12 @@ class MainActivity : ComponentActivity() {
                     },
                     onRefresh = {
                         ensureServiceStarted()
-                        ioExecutor.execute { NearlaneRuntime.refreshFromEngine() }
+                        ioExecutor.execute { NearlaneRuntime.refreshAndSyncReceived(applicationContext) }
                     },
                     onCheckUpdates = {
                         val ver = runCatching {
-                            packageManager.getPackageInfo(packageName, 0).versionName ?: "0.1.0"
-                        }.getOrDefault("0.1.0")
+                            packageManager.getPackageInfo(packageName, 0).versionName ?: "0.1.1"
+                        }.getOrDefault("0.1.1")
                         ioExecutor.execute { NearlaneRuntime.checkForUpdatesManual(ver) }
                     },
                     onOpenUrl = { url ->
@@ -385,6 +403,36 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun openOrShareReceivedFile(filePath: String, shareOnly: Boolean) {
+        val file = File(filePath)
+        if (!file.exists()) {
+            NearlaneRuntime.setBanner("文件不存在或已被移除")
+            return
+        }
+        val uri = runCatching {
+            FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+        }.getOrNull() ?: return
+        val ext = file.extension.lowercase()
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+        val intent = if (shareOnly) {
+            Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        } else {
+            Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+        runCatching {
+            startActivity(Intent.createChooser(intent, file.name))
+        }.onFailure {
+            NearlaneRuntime.setBanner("未找到可打开此文件的应用，文件已同步至系统「下载/Nearlane」")
+        }
+    }
+
     override fun onDestroy() {
         ioExecutor.shutdownNow()
         super.onDestroy()
@@ -528,6 +576,9 @@ fun NearlaneAndroidApp(
     onSendStaged: (String, String?) -> Unit,
     onSendTextDirect: (String, String?, String, Boolean) -> Unit,
     onDismissReceivedText: (String) -> Unit,
+    onDismissTransfer: (String) -> Unit,
+    onOpenReceivedFile: (String) -> Unit,
+    onShareReceivedFile: (String) -> Unit,
     onSetVisibility: (String) -> Unit,
     onRespondGuest: (String, Boolean, Boolean) -> Unit,
     onOpenPairing: () -> Unit,
@@ -736,12 +787,99 @@ fun NearlaneAndroidApp(
                             }
                         }
 
-                        if (ui.receiveDir.isNotEmpty()) {
-                            Text(
-                                text = "接收目录：${ui.receiveDir}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color(0xFF9CA3AF)
-                            )
+                        Text(
+                            text = "已自动同步至系统「下载/Nearlane」（照片与视频已同步至系统相册）",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF9CA3AF)
+                        )
+                    }
+                }
+            }
+
+            // 1.5 Live Transfer Progress & Error Cards
+            if (ui.transfers.isNotEmpty()) {
+                item {
+                    Text("实时传输进度", style = MaterialTheme.typography.titleSmall, color = SignalVermilionLight)
+                }
+                items(ui.transfers.take(4), key = { it.transferIdHex }) { t ->
+                    val isFailed = t.status == "failed"
+                    val isDone = t.status == "completed"
+                    val pct = if (t.totalBytes > 0L) {
+                        (t.bytesTransferred.toFloat() / t.totalBytes.toFloat()).coerceIn(0f, 1f)
+                    } else if (isDone) 1f else 0f
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (isFailed) Color(0xFF2B181A) else CarbonCard
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            when {
+                                isFailed -> Color(0xFFEF4444).copy(alpha = 0.55f)
+                                isDone -> OnlineGreen.copy(alpha = 0.45f)
+                                else -> SignalVermilionLight.copy(alpha = 0.45f)
+                            }
+                        )
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${if (t.direction == "send") "→" else "←"} ${t.peerName} · ${t.status}",
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (!t.isActive) {
+                                    TextButton(
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                        onClick = { onDismissTransfer(t.transferIdHex) }
+                                    ) {
+                                        Text("关闭", style = MaterialTheme.typography.labelSmall, color = Color(0xFF9CA3AF))
+                                    }
+                                }
+                            }
+                            if (t.isActive || isDone) {
+                                LinearProgressIndicator(
+                                    progress = { pct },
+                                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(99.dp)),
+                                    color = if (isDone) OnlineGreen else SignalVermilionLight,
+                                    trackColor = Color.White.copy(alpha = 0.10f)
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "${formatBytes(t.bytesTransferred)} / ${formatBytes(t.totalBytes)} (${t.entriesCompleted}/${t.totalEntries})",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = Color(0xFF9CA3AF)
+                                    )
+                                    if (t.speedBytesPerSec > 0L && t.isActive) {
+                                        Text(
+                                            text = "${formatBytes(t.speedBytesPerSec)}/s",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = SignalVermilionLight
+                                        )
+                                    }
+                                }
+                            }
+                            if (!t.errorMessage.isNullOrBlank()) {
+                                Text(
+                                    text = t.errorMessage,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFFFCA5A5)
+                                )
+                            }
                         }
                     }
                 }
@@ -1121,6 +1259,70 @@ fun NearlaneAndroidApp(
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
+                    }
+                }
+            }
+
+            // 6.5 Recently Received Files (with one-tap Open / Share)
+            if (ui.receivedFiles.isNotEmpty()) {
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = CarbonCard),
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("已接收文件（已同步至下载/相册）", style = MaterialTheme.typography.titleSmall, color = SignalVermilionLight)
+                                Text("${ui.receivedFiles.size} 项", style = MaterialTheme.typography.labelSmall, color = Color(0xFF9CA3AF))
+                            }
+                            ui.receivedFiles.take(8).forEach { rf ->
+                                Surface(
+                                    color = CarbonTile,
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = rf.relativePath,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = formatBytes(rf.sizeBytes),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = Color(0xFF9CA3AF)
+                                            )
+                                        }
+                                        OutlinedButton(
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                            onClick = { onOpenReceivedFile(rf.absolutePath) }
+                                        ) {
+                                            Text("打开", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                        TextButton(
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                            onClick = { onShareReceivedFile(rf.absolutePath) }
+                                        ) {
+                                            Text("分享", style = MaterialTheme.typography.labelSmall, color = SignalVermilionLight)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

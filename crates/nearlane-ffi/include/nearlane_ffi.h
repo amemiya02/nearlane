@@ -16,11 +16,36 @@ MobileNodeHandle *nearlane_mobile_start(
     bool enable_mdns
 );
 
+MobileNodeHandle *nearlane_mobile_start_with_dirs(
+    const char *data_dir,
+    const char *receive_dir,
+    const char *device_name,
+    bool enable_mdns
+);
+
 void nearlane_mobile_stop(MobileNodeHandle *handle);
 
 char *nearlane_mobile_status_json(const MobileNodeHandle *handle);
 
+bool nearlane_mobile_set_visibility(
+    const MobileNodeHandle *handle,
+    const char *mode
+);
+
+bool nearlane_mobile_guest_respond(
+    const MobileNodeHandle *handle,
+    const char *offer_id,
+    bool accept,
+    bool block_peer
+);
+
 char *nearlane_mobile_pair_open(const MobileNodeHandle *handle);
+
+char *nearlane_mobile_pair_join(
+    const MobileNodeHandle *handle,
+    const char *qr_uri,
+    const char *override_addr
+);
 
 char *nearlane_mobile_send_files(
     const MobileNodeHandle *handle,
@@ -38,6 +63,11 @@ char *nearlane_mobile_send_text(
 );
 
 void nearlane_mobile_dismiss_text(
+    const MobileNodeHandle *handle,
+    const char *transfer_id_hex
+);
+
+void nearlane_mobile_dismiss_transfer(
     const MobileNodeHandle *handle,
     const char *transfer_id_hex
 );

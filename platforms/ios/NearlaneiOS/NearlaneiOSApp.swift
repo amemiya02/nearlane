@@ -24,6 +24,235 @@ private func formatBinaryBytes(_ bytes: UInt64) -> String {
     return "\(bytes) B"
 }
 
+// MARK: - Rust FFI DTOs & Thread-Safe C ABI Bridge
+
+struct MobilePeerDTO: Decodable, Identifiable, Sendable {
+    var id: String { instance_id }
+    let instance_id: String
+    let device_name: String?
+    let is_fleet_hint: Bool
+    let known_spki_hash: String?
+    let addresses: [String]
+
+    var preferredAddress: String? {
+        addresses.first(where: { !$0.lowercased().hasPrefix("[fe80:") }) ?? addresses.first
+    }
+}
+
+struct MobileGuestOfferDTO: Decodable, Identifiable, Sendable {
+    var id: String { offer_id }
+    let offer_id: String
+    let peer_name: String
+    let sas_code: String
+    let total_entries: UInt64
+    let total_bytes: UInt64
+    let top_level_names: [String]
+    let has_executable: Bool
+}
+
+struct MobileReceivedTextDTO: Decodable, Identifiable, Sendable {
+    var id: String { transfer_id_hex }
+    let transfer_id_hex: String
+    let peer_name: String
+    let kind: String
+    let text: String
+    let timestamp_ms: Int64
+}
+
+struct MobileActiveTransferDTO: Decodable, Identifiable, Sendable {
+    var id: String { transfer_id_hex }
+    let transfer_id_hex: String
+    let direction: String
+    let peer_name: String
+    let item_names: [String]
+    let status: String
+    let bytes_transferred: UInt64
+    let total_bytes: UInt64
+    let entries_completed: UInt64
+    let total_entries: UInt64
+    let speed_bytes_per_sec: UInt64
+    let error_message: String?
+
+    var isActive: Bool {
+        status == "connecting" || status == "waiting_approval" || status == "transferring" || status == "committing"
+    }
+}
+
+struct MobileInterfaceDTO: Decodable, Sendable {
+    let name: String
+    let ip: String
+    let is_link_local_v6: Bool?
+}
+
+struct MobileStatusDTO: Decodable, Sendable {
+    let running: Bool?
+    let version: String?
+    let device_name: String?
+    let device_id: String?
+    let spki_hash: String?
+    let listen_port: UInt16?
+    let visibility: String?
+    let receive_dir: String?
+    let fleet_count: Int?
+    let peers: [MobilePeerDTO]?
+    let pending_guest_offers: [MobileGuestOfferDTO]?
+    let recent_texts: [MobileReceivedTextDTO]?
+    let transfers: [MobileActiveTransferDTO]?
+    let interfaces: [MobileInterfaceDTO]?
+}
+
+struct MobileActionResultDTO: Decodable, Sendable {
+    let ok: Bool
+    let error: String?
+    let committed: UInt64?
+    let bytes_sent: UInt64?
+    let device_name: String?
+}
+
+/// Thread-safe Swift 6 wrapper around the embedded Rust `nearlane-ffi` QUIC mTLS 1.3 engine.
+final class NearlaneMobileFfi: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handle: OpaquePointer?
+
+    var isRunning: Bool {
+        lock.withLock { handle != nil }
+    }
+
+    func start(dataDir: String, receiveDir: String, deviceName: String) -> Bool {
+        lock.withLock {
+            if handle != nil { return true }
+            let ptr: OpaquePointer? = dataDir.withCString { dPtr in
+                receiveDir.withCString { rPtr in
+                    deviceName.withCString { nPtr in
+                        nearlane_mobile_start_with_dirs(dPtr, rPtr, nPtr, true)
+                    }
+                }
+            }
+            handle = ptr
+            return ptr != nil
+        }
+    }
+
+    func stop() {
+        let old: OpaquePointer? = lock.withLock {
+            let cur = handle
+            handle = nil
+            return cur
+        }
+        if let old {
+            nearlane_mobile_stop(old)
+        }
+    }
+
+    func status() -> MobileStatusDTO? {
+        let cur = lock.withLock { handle }
+        guard let cur, let rawPtr = nearlane_mobile_status_json(cur) else { return nil }
+        defer { nearlane_mobile_free_string(rawPtr) }
+        let json = String(cString: rawPtr)
+        return try? JSONDecoder().decode(MobileStatusDTO.self, from: Data(json.utf8))
+    }
+
+    func setVisibility(_ mode: String) -> Bool {
+        let cur = lock.withLock { handle }
+        guard let cur else { return false }
+        return mode.withCString { nearlane_mobile_set_visibility(cur, $0) }
+    }
+
+    func respondGuest(offerId: String, accept: Bool, block: Bool) -> Bool {
+        let cur = lock.withLock { handle }
+        guard let cur else { return false }
+        return offerId.withCString { nearlane_mobile_guest_respond(cur, $0, accept, block) }
+    }
+
+    func pairOpen() -> String? {
+        let cur = lock.withLock { handle }
+        guard let cur, let ptr = nearlane_mobile_pair_open(cur) else { return nil }
+        defer { nearlane_mobile_free_string(ptr) }
+        return String(cString: ptr)
+    }
+
+    func pairJoin(qrUri: String, overrideAddr: String? = nil) -> MobileActionResultDTO {
+        let cur = lock.withLock { handle }
+        guard let cur else {
+            return MobileActionResultDTO(ok: false, error: "Engine not running", committed: nil, bytes_sent: nil, device_name: nil)
+        }
+        let rawPtr: UnsafeMutablePointer<CChar>? = qrUri.withCString { uPtr in
+            if let ov = overrideAddr, !ov.isEmpty {
+                return ov.withCString { oPtr in nearlane_mobile_pair_join(cur, uPtr, oPtr) }
+            }
+            return nearlane_mobile_pair_join(cur, uPtr, nil)
+        }
+        guard let rawPtr else {
+            return MobileActionResultDTO(ok: false, error: "Null response", committed: nil, bytes_sent: nil, device_name: nil)
+        }
+        defer { nearlane_mobile_free_string(rawPtr) }
+        let json = String(cString: rawPtr)
+        return (try? JSONDecoder().decode(MobileActionResultDTO.self, from: Data(json.utf8)))
+            ?? MobileActionResultDTO(ok: false, error: json, committed: nil, bytes_sent: nil, device_name: nil)
+    }
+
+    func sendFiles(targetAddr: String, fleetSpki: String?, paths: [String]) -> MobileActionResultDTO {
+        let cur = lock.withLock { handle }
+        guard let cur,
+              let jsonData = try? JSONEncoder().encode(paths),
+              let pathsJson = String(data: jsonData, encoding: .utf8)
+        else {
+            return MobileActionResultDTO(ok: false, error: "Engine not running", committed: nil, bytes_sent: nil, device_name: nil)
+        }
+        let rawPtr: UnsafeMutablePointer<CChar>? = targetAddr.withCString { aPtr in
+            pathsJson.withCString { pPtr in
+                if let spki = fleetSpki, !spki.isEmpty {
+                    return spki.withCString { sPtr in nearlane_mobile_send_files(cur, aPtr, sPtr, pPtr) }
+                }
+                return nearlane_mobile_send_files(cur, aPtr, nil, pPtr)
+            }
+        }
+        guard let rawPtr else {
+            return MobileActionResultDTO(ok: false, error: "Null response", committed: nil, bytes_sent: nil, device_name: nil)
+        }
+        defer { nearlane_mobile_free_string(rawPtr) }
+        let json = String(cString: rawPtr)
+        return (try? JSONDecoder().decode(MobileActionResultDTO.self, from: Data(json.utf8)))
+            ?? MobileActionResultDTO(ok: false, error: json, committed: nil, bytes_sent: nil, device_name: nil)
+    }
+
+    func sendText(targetAddr: String, fleetSpki: String?, text: String, isClipboard: Bool) -> MobileActionResultDTO {
+        let cur = lock.withLock { handle }
+        guard let cur else {
+            return MobileActionResultDTO(ok: false, error: "Engine not running", committed: nil, bytes_sent: nil, device_name: nil)
+        }
+        let rawPtr: UnsafeMutablePointer<CChar>? = targetAddr.withCString { aPtr in
+            text.withCString { tPtr in
+                if let spki = fleetSpki, !spki.isEmpty {
+                    return spki.withCString { sPtr in nearlane_mobile_send_text(cur, aPtr, sPtr, tPtr, isClipboard) }
+                }
+                return nearlane_mobile_send_text(cur, aPtr, nil, tPtr, isClipboard)
+            }
+        }
+        guard let rawPtr else {
+            return MobileActionResultDTO(ok: false, error: "Null response", committed: nil, bytes_sent: nil, device_name: nil)
+        }
+        defer { nearlane_mobile_free_string(rawPtr) }
+        let json = String(cString: rawPtr)
+        return (try? JSONDecoder().decode(MobileActionResultDTO.self, from: Data(json.utf8)))
+            ?? MobileActionResultDTO(ok: false, error: json, committed: nil, bytes_sent: nil, device_name: nil)
+    }
+
+    func dismissText(_ transferIdHex: String) {
+        let cur = lock.withLock { handle }
+        guard let cur else { return }
+        transferIdHex.withCString { nearlane_mobile_dismiss_text(cur, $0) }
+    }
+
+    func dismissTransfer(_ transferIdHex: String) {
+        let cur = lock.withLock { handle }
+        guard let cur else { return }
+        transferIdHex.withCString { nearlane_mobile_dismiss_transfer(cur, $0) }
+    }
+}
+
+// MARK: - Media Transferable & Staged Queue Types
+
 /// Streams picked photos and videos directly to a temporary file URL (no full-RAM buffering).
 struct PickedMediaTransferable: Transferable, Sendable {
     let fileURL: URL
@@ -107,13 +336,6 @@ struct iOSStagedSendItem: Identifiable, Sendable, Equatable {
     }
 }
 
-struct ReceivedTextSnippet: Identifiable, Sendable, Equatable {
-    let id: String
-    let peerName: String
-    let isClipboard: Bool
-    let text: String
-}
-
 @main
 struct NearlaneiOSApp: App {
     @StateObject private var coordinator = NearlaneMobileCoordinator()
@@ -137,61 +359,180 @@ struct NearlaneiOSApp: App {
     }
 }
 
+// MARK: - Live Mobile Engine Coordinator
+
 @MainActor
 final class NearlaneMobileCoordinator: ObservableObject {
     @Published var isListeningForeground = false
-    @Published var discoveredPeers: [DiscoveredPeerInfo] = []
+    @Published var listenPort: UInt16 = 53318
+    @Published var localLanAddress: String = ""
+    @Published var deviceName: String = UIDevice.current.name
+    @Published var visibilityMode: String = "Everyone"
+    @Published var fleetCount: Int = 1
+    @Published var discoveredPeers: [MobilePeerDTO] = []
+    @Published var guestOffers: [MobileGuestOfferDTO] = []
+    @Published var receivedTexts: [MobileReceivedTextDTO] = []
+    @Published var activeTransfers: [MobileActiveTransferDTO] = []
     @Published var fleetMembers: [FleetPeerSnapshot] = []
     @Published var pendingHandoffs: [ShareOutboxHandoff] = []
     @Published var stagedItems: [iOSStagedSendItem] = []
-    @Published var receivedTexts: [ReceivedTextSnippet] = []
     @Published var manualTargetAddr: String = ""
+    @Published var pairingUri: String = ""
+    @Published var pairJoinInput: String = ""
     @Published var statusBanner: String = ""
     @Published var isImportingMedia: Bool = false
+    @Published var isSending: Bool = false
     @Published var isCheckingUpdate: Bool = false
     @Published var updateMessage: String?
     @Published var updateReleaseURL: URL = URL(string: "https://github.com/amemiya02/nearlane/releases/latest")!
 
+    private let ffi = NearlaneMobileFfi()
     private var browser: NWBrowser?
+    private var pollTask: Task<Void, Never>?
     private var activeActivity: Activity<NearlaneTransferAttributes>?
 
-    struct DiscoveredPeerInfo: Identifiable, Sendable {
-        let id: String
-        let name: String
-        let isFleetHint: Bool
-    }
-
     var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.1"
     }
 
-    /// §4.2: iOS listens and receives ONLY while the app is in the foreground (D8).
-    func startForegroundListening() {
-        guard !isListeningForeground else { return }
-        isListeningForeground = true
+    var receiveDirectoryURL: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return docs.appendingPathComponent("Nearlane", isDirectory: true)
+    }
 
-        // §5.2 L1: Native Apple NWBrowser over `_nearlane._udp` (requires NSBonjourServices, no multicast entitlement)
-        let params = NWParameters()
-        params.includePeerToPeer = false // Phase 4 L4 opt-in (§5.2)
-        let b = NWBrowser(for: .bonjour(type: "_nearlane._udp", domain: nil), using: params)
-        b.browseResultsChangedHandler = { [weak self] results, _ in
-            let localName = UIDevice.current.name
-            var seen = Set<String>()
-            var mapped: [DiscoveredPeerInfo] = []
-            for res in results {
-                if case let .service(name, _, _, _) = res.endpoint {
-                    guard name != localName, seen.insert(name).inserted else { continue }
-                    mapped.append(DiscoveredPeerInfo(id: name, name: name, isFleetHint: false))
+    /// §4.2: iOS starts the embedded Rust QUIC mTLS 1.3 engine in foreground (D8) and saves
+    /// received files into `Documents/Nearlane` (visible directly in Apple Files app).
+    func startForegroundListening() {
+        let fm = FileManager.default
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.temporaryDirectory
+        let dataDir = appSupport.appendingPathComponent("Nearlane", isDirectory: true)
+        let recvDir = receiveDirectoryURL
+        try? fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: recvDir, withIntermediateDirectories: true)
+
+        let devName = UIDevice.current.name
+        let ffi = self.ffi
+
+        if !ffi.isRunning {
+            Task.detached {
+                let started = ffi.start(dataDir: dataDir.path, receiveDir: recvDir.path, deviceName: devName)
+                await MainActor.run {
+                    self.isListeningForeground = started
+                    if !started {
+                        self.statusBanner = tr("Failed to start local QUIC engine.", "本地 QUIC 引擎启动失败。")
+                    } else {
+                        self.refreshFromEngine()
+                    }
                 }
             }
-            Task { @MainActor in
-                self?.discoveredPeers = mapped
+        } else {
+            isListeningForeground = true
+            refreshFromEngine()
+        }
+
+        // Trigger iOS Local Network permission prompt cleanly via NWBrowser
+        if browser == nil {
+            let params = NWParameters()
+            params.includePeerToPeer = false
+            let b = NWBrowser(for: .bonjour(type: "_nearlane._udp", domain: nil), using: params)
+            b.start(queue: .main)
+            self.browser = b
+        }
+
+        if pollTask == nil {
+            pollTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    let fast = self?.activeTransfers.contains(where: \.isActive) == true || self?.isSending == true
+                    try? await Task.sleep(for: fast ? .milliseconds(500) : .seconds(2))
+                    guard let self else { break }
+                    self.refreshFromEngine()
+                }
             }
         }
-        b.start(queue: .main)
-        self.browser = b
 
         publishReadOnlyFleetSnapshot()
+    }
+
+    func refreshFromEngine() {
+        let ffi = self.ffi
+        Task.detached {
+            guard let st = ffi.status() else { return }
+            let port = st.listen_port ?? 53318
+            let ip = st.interfaces?
+                .first(where: { $0.ip.contains(".") && !$0.ip.hasPrefix("127.") })?
+                .ip ?? ""
+            await MainActor.run {
+                self.isListeningForeground = st.running ?? true
+                self.listenPort = port
+                self.deviceName = st.device_name ?? UIDevice.current.name
+                self.visibilityMode = st.visibility ?? "Everyone"
+                self.fleetCount = st.fleet_count ?? 1
+                self.discoveredPeers = st.peers ?? []
+                self.guestOffers = st.pending_guest_offers ?? []
+                self.receivedTexts = st.recent_texts ?? []
+                self.activeTransfers = st.transfers ?? []
+                if !ip.isEmpty {
+                    self.localLanAddress = "\(ip):\(port)"
+                }
+            }
+        }
+    }
+
+    func setVisibility(_ mode: String) {
+        visibilityMode = mode
+        let ffi = self.ffi
+        Task.detached {
+            _ = ffi.setVisibility(mode)
+            await MainActor.run { self.refreshFromEngine() }
+        }
+    }
+
+    func respondGuestOffer(offerId: String, accept: Bool, block: Bool = false) {
+        let ffi = self.ffi
+        Task.detached {
+            _ = ffi.respondGuest(offerId: offerId, accept: accept, block: block)
+            await MainActor.run {
+                self.statusBanner = accept
+                    ? tr("Accepted incoming transfer — saving to Files/Nearlane.", "已接受传入传输，文件将保存至「文件」App 的 Nearlane 目录。")
+                    : tr("Declined incoming transfer.", "已拒绝该传入传输。")
+                self.refreshFromEngine()
+            }
+        }
+    }
+
+    func openPairingWindow() {
+        let ffi = self.ffi
+        Task.detached {
+            let uri = ffi.pairOpen() ?? ""
+            await MainActor.run {
+                self.pairingUri = uri
+                if !uri.isEmpty {
+                    self.statusBanner = tr("Pairing window open (120s).", "配对窗口已开启（120 秒有效）。")
+                }
+            }
+        }
+    }
+
+    func joinPairingUri() {
+        let uri = pairJoinInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !uri.isEmpty else { return }
+        let ffi = self.ffi
+        isSending = true
+        Task.detached {
+            let res = ffi.pairJoin(qrUri: uri)
+            await MainActor.run {
+                self.isSending = false
+                if res.ok {
+                    self.pairJoinInput = ""
+                    self.statusBanner = tr("Paired with \(res.device_name ?? "device").", "已与「\(res.device_name ?? "设备")」配对成功。")
+                } else {
+                    self.statusBanner = tr("Pairing failed: \(res.error ?? "unknown")", "配对失败：\(res.error ?? "未知错误")")
+                }
+                self.refreshFromEngine()
+            }
+        }
     }
 
     /// §4.2: Write atomic read-only Fleet snapshot to App Group container so Share Extension never touches redb.
@@ -379,62 +720,108 @@ final class NearlaneMobileCoordinator: ObservableObject {
         stagedItems.removeAll()
     }
 
-    /// Package staged items into an independent Outbox transfer record & launch Foreground Live Activity.
-    func dispatchStagedItems(toPeerName targetName: String, targetSpkiHex: String? = nil) {
-        guard !stagedItems.isEmpty else {
-            statusBanner = tr("Select files, media, folder, text, or clipboard first.", "请先通过上方分类选择要发送的内容。")
+    /// Send all staged items (files, folders, photos/videos, text, clipboard) over real QUIC mTLS 1.3.
+    func sendStagedItems(to targetAddr: String, displayName: String, fleetSpkiHex: String? = nil) {
+        let trimmed = targetAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !stagedItems.isEmpty else {
+            statusBanner = tr("Select content and a target device first.", "请先选择要发送的内容和目标设备。")
             return
         }
+        let snapshot = stagedItems
+        let totalBytes = snapshot.reduce(UInt64(0)) { $0 + $1.byteSize }
         let transferId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        let outboxDir = NearlaneAppGroup.outboxDirectoryURL()
-        try? FileManager.default.createDirectory(at: outboxDir, withIntermediateDirectories: true)
+        startTransferLiveActivity(transferId: transferId, peerName: displayName, totalBytes: totalBytes, totalItems: snapshot.count)
 
-        var relPaths: [String] = []
-        var totalBytes: UInt64 = 0
-        for item in stagedItems {
-            totalBytes += item.byteSize
+        var filePaths: [String] = []
+        var stagedURLs: [URL] = []
+        var textItems: [(String, Bool)] = []
+        for item in snapshot {
             switch item.kind {
-            case .file(let url, _), .folder(let url, _, _), .media(let url, _, _):
-                relPaths.append(url.lastPathComponent)
+            case .file(let u, _), .folder(let u, _, _), .media(let u, _, _):
+                filePaths.append(u.path)
+                stagedURLs.append(u)
             case .text(let body, let isClip):
-                let name = isClip ? "clipboard-\(transferId.prefix(6)).txt" : "text-\(transferId.prefix(6)).txt"
-                let txtURL = stagingDirectory().appendingPathComponent(name)
-                try? body.data(using: .utf8)?.write(to: txtURL, options: .atomic)
-                relPaths.append(name)
+                textItems.append((body, isClip))
             }
         }
 
-        let handoff = ShareOutboxHandoff(
-            transfer_id_hex: transferId,
-            target_spki_hex: targetSpkiHex,
-            target_device_name: targetName,
-            staged_relative_paths: relPaths,
-            total_bytes: totalBytes,
-            completed: false,
-            created_at_ms: Int64(Date().timeIntervalSince1970 * 1000)
-        )
-        if let data = try? JSONEncoder().encode(handoff) {
-            let dst = outboxDir.appendingPathComponent("\(transferId).json")
-            try? data.write(to: dst, options: .atomic)
-        }
+        let ffi = self.ffi
+        isSending = true
+        statusBanner = tr("Sending \(snapshot.count) item(s) to \(displayName)…", "正在向「\(displayName)」发送 \(snapshot.count) 项…")
 
-        let itemCount = stagedItems.count
-        startTransferLiveActivity(transferId: transferId, peerName: targetName, totalBytes: totalBytes, totalItems: itemCount)
-        stagedItems.removeAll()
-        absorbShareOutbox()
-        statusBanner = tr(
-            "Queued \(itemCount) item(s) (\(formatBinaryBytes(totalBytes))) for \(targetName).",
-            "已向「\(targetName)」提交 \(itemCount) 项（\(formatBinaryBytes(totalBytes))）。"
-        )
+        Task.detached {
+            var totalCommitted: UInt64 = 0
+            var bytesSent: UInt64 = 0
+            var firstError: String?
+
+            if !filePaths.isEmpty {
+                let res = ffi.sendFiles(targetAddr: trimmed, fleetSpki: fleetSpkiHex, paths: filePaths)
+                if res.ok {
+                    totalCommitted += res.committed ?? UInt64(filePaths.count)
+                    bytesSent += res.bytes_sent ?? 0
+                } else {
+                    firstError = res.error ?? "Transfer failed"
+                }
+            }
+
+            if firstError == nil {
+                for (body, isClip) in textItems {
+                    let res = ffi.sendText(targetAddr: trimmed, fleetSpki: fleetSpkiHex, text: body, isClipboard: isClip)
+                    if res.ok {
+                        totalCommitted += 1
+                        bytesSent += res.bytes_sent ?? UInt64(body.utf8.count)
+                    } else {
+                        firstError = res.error ?? "Text transfer failed"
+                        break
+                    }
+                }
+            }
+
+            await MainActor.run {
+                self.isSending = false
+                if let err = firstError {
+                    self.statusBanner = tr("Send failed: \(err)", "发送失败：\(err)")
+                } else {
+                    for u in stagedURLs {
+                        try? FileManager.default.removeItem(at: u)
+                    }
+                    let sentIds = Set(snapshot.map(\.id))
+                    self.stagedItems.removeAll { sentIds.contains($0.id) }
+                    self.statusBanner = tr(
+                        "Sent \(totalCommitted) item(s) (\(formatBinaryBytes(bytesSent))) to \(displayName).",
+                        "发送完成：\(totalCommitted) 项（\(formatBinaryBytes(bytesSent))）→ \(displayName)。"
+                    )
+                }
+                self.refreshFromEngine()
+            }
+        }
     }
 
     func dismissReceivedText(_ id: String) {
-        receivedTexts.removeAll { $0.id == id }
+        receivedTexts.removeAll { $0.transfer_id_hex == id }
+        let ffi = self.ffi
+        Task.detached {
+            ffi.dismissText(id)
+            await MainActor.run { self.refreshFromEngine() }
+        }
     }
 
-    func copyText(_ text: String) {
+    func dismissTransfer(_ id: String) {
+        activeTransfers.removeAll { $0.transfer_id_hex == id && !$0.isActive }
+        let ffi = self.ffi
+        Task.detached {
+            ffi.dismissTransfer(id)
+            await MainActor.run { self.refreshFromEngine() }
+        }
+    }
+
+    func copyText(_ text: String, label: String? = nil) {
         UIPasteboard.general.string = text
-        statusBanner = tr("Copied to clipboard.", "已复制到系统剪贴板。")
+        if let label {
+            statusBanner = tr("Copied \(label): \(text)", "已复制\(label)：\(text)")
+        } else {
+            statusBanner = tr("Copied to clipboard.", "已复制到系统剪贴板。")
+        }
     }
 
     /// Manual user-triggered GitHub Releases check (zero automatic background calls).
@@ -491,7 +878,7 @@ final class NearlaneMobileCoordinator: ObservableObject {
 
     /// §4.2 & D13 (iOS 26+): Register `BGContinuedProcessingTask` when leaving foreground during active transfer.
     func scheduleContinuedProcessingIfNeeded() {
-        guard !pendingHandoffs.isEmpty else { return }
+        guard !pendingHandoffs.isEmpty || activeTransfers.contains(where: \.isActive) else { return }
         if #available(iOS 26.0, *) {
             let req = BGContinuedProcessingTaskRequest(
                 identifier: "app.nearlane.ios.transfer.continued",
@@ -510,7 +897,7 @@ final class NearlaneMobileCoordinator: ObservableObject {
             return
         }
         let opts = PHAssetResourceRequestOptions()
-        opts.isNetworkAccessAllowed = false // §1.1 #1: strictly offline, zero cloud download
+        opts.isNetworkAccessAllowed = false
         PHAssetResourceManager.default().requestData(for: primary, options: opts, dataReceivedHandler: onChunk, completionHandler: completion)
     }
 
@@ -606,7 +993,6 @@ struct iOSSendCategoryTile: View {
 
 struct NearlaneiOSRootView: View {
     @ObservedObject var coordinator: NearlaneMobileCoordinator
-    @State private var visibility: Int = 0
     @State private var showFileImporter = false
     @State private var showFolderImporter = false
     @State private var showTextSheet = false
@@ -628,30 +1014,48 @@ struct NearlaneiOSRootView: View {
                         }
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
-                                Text(UIDevice.current.name).font(.headline)
-                                Text("UDP 53318")
+                                Text(coordinator.deviceName).font(.headline)
+                                Text("UDP \(String(coordinator.listenPort))")
                                     .font(.caption2.monospaced())
                                     .padding(.horizontal, 6).padding(.vertical, 2)
                                     .background(Color.nearlaneVermilionLight.opacity(0.18), in: Capsule())
                                     .foregroundStyle(Color.nearlaneVermilionLight)
                             }
-                            Text(String(localized: "device-ios-open-required"))
-                                .font(.caption)
+                            if !coordinator.localLanAddress.isEmpty {
+                                Button {
+                                    coordinator.copyText(coordinator.localLanAddress, label: tr("LAN address", "本机地址"))
+                                } label: {
+                                    Label(coordinator.localLanAddress, systemImage: "doc.on.doc")
+                                        .font(.caption.monospaced())
+                                }
+                                .buttonStyle(.plain)
                                 .foregroundStyle(.secondary)
+                            } else {
+                                Text(String(localized: "device-ios-open-required"))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         Spacer()
                         Circle()
-                            .fill(coordinator.isListeningForeground ? Color.green : Color.gray)
+                            .fill(coordinator.isListeningForeground ? Color.green : Color.orange)
                             .frame(width: 10, height: 10)
                     }
                     .padding(.vertical, 4)
 
-                    Picker("Visibility", selection: $visibility) {
-                        Text(String(localized: "visibility-everyone")).tag(0)
-                        Text(String(localized: "visibility-fleet-only")).tag(1)
-                        Text(String(localized: "visibility-stealth")).tag(2)
+                    Picker("Visibility", selection: Binding(
+                        get: { coordinator.visibilityMode },
+                        set: { coordinator.setVisibility($0) }
+                    )) {
+                        Text(String(localized: "visibility-everyone")).tag("Everyone")
+                        Text(String(localized: "visibility-fleet-only")).tag("FleetOnly")
+                        Text(String(localized: "visibility-stealth")).tag("Stealth")
                     }
                     .pickerStyle(.segmented)
+
+                    Text(tr("Received files are saved in Files → On My iPhone → Nearlane", "接收文件自动保存至「文件」App → 我的 iPhone → Nearlane"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
 
                 if !coordinator.statusBanner.isEmpty {
@@ -674,14 +1078,103 @@ struct NearlaneiOSRootView: View {
                     }
                 }
 
+                // Live Transfer Progress & Errors
+                if !coordinator.activeTransfers.isEmpty {
+                    Section(tr("Transfers", "实时传输进度")) {
+                        ForEach(coordinator.activeTransfers.prefix(4)) { t in
+                            let isFailed = t.status == "failed"
+                            let isDone = t.status == "completed"
+                            let pct = t.total_bytes > 0
+                                ? min(1.0, Double(t.bytes_transferred) / Double(t.total_bytes))
+                                : (isDone ? 1.0 : 0.0)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Image(systemName: t.direction == "send" ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
+                                        .foregroundStyle(isFailed ? .red : (isDone ? .green : Color.nearlaneVermilionLight))
+                                    Text("\(t.direction == "send" ? "→" : "←") \(t.peer_name)")
+                                        .font(.subheadline.weight(.semibold))
+                                    Spacer()
+                                    Text(t.status)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                    if !t.isActive {
+                                        Button {
+                                            coordinator.dismissTransfer(t.transfer_id_hex)
+                                        } label: {
+                                            Image(systemName: "xmark")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                if t.isActive || isDone {
+                                    ProgressView(value: pct)
+                                        .tint(isDone ? .green : Color.nearlaneVermilionLight)
+                                    HStack {
+                                        Text("\(formatBinaryBytes(t.bytes_transferred)) / \(formatBinaryBytes(t.total_bytes))")
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                        if t.speed_bytes_per_sec > 0 && t.isActive {
+                                            Text("\(formatBinaryBytes(t.speed_bytes_per_sec))/s")
+                                                .font(.caption2.monospaced())
+                                                .foregroundStyle(Color.nearlaneVermilionLight)
+                                        }
+                                    }
+                                }
+                                if let err = t.error_message, !err.isEmpty {
+                                    Text(err)
+                                        .font(.caption)
+                                        .foregroundStyle(.red)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+
+                // Pending Incoming Guest Offers (6-digit SAS verification)
+                if !coordinator.guestOffers.isEmpty {
+                    Section(tr("Incoming Guest Transfers", "待确认的传入传输")) {
+                        ForEach(coordinator.guestOffers) { offer in
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text(offer.peer_name).font(.headline)
+                                    Spacer()
+                                    Text("SAS \(offer.sas_code)")
+                                        .font(.caption.monospaced().bold())
+                                        .padding(.horizontal, 8).padding(.vertical, 3)
+                                        .background(Color.nearlaneVermilionLight.opacity(0.18), in: Capsule())
+                                        .foregroundStyle(Color.nearlaneVermilionLight)
+                                }
+                                Text("\(offer.total_entries) \(tr("items", "项")) (\(formatBinaryBytes(offer.total_bytes))) · \(offer.top_level_names.joined(separator: ", "))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                HStack(spacing: 10) {
+                                    Button(String(localized: "guest-accept")) {
+                                        coordinator.respondGuestOffer(offerId: offer.offer_id, accept: true)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    Button(String(localized: "guest-decline")) {
+                                        coordinator.respondGuestOffer(offerId: offer.offer_id, accept: false)
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                }
+
                 // Received Text / Clipboard Inbox
                 if !coordinator.receivedTexts.isEmpty {
                     Section(tr("Received Text & Clipboard", "收到的文本与剪贴板")) {
                         ForEach(coordinator.receivedTexts) { item in
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack {
-                                    Text(item.peerName).font(.subheadline.bold())
-                                    Text(item.isClipboard ? tr("Clipboard", "剪贴板") : tr("Text", "文本"))
+                                    Text(item.peer_name).font(.subheadline.bold())
+                                    Text(item.kind == "clipboard" ? tr("Clipboard", "剪贴板") : tr("Text", "文本"))
                                         .font(.caption2.bold())
                                         .padding(.horizontal, 6).padding(.vertical, 2)
                                         .background(Color.nearlaneVermilionLight.opacity(0.16), in: Capsule())
@@ -693,7 +1186,7 @@ struct NearlaneiOSRootView: View {
                                     .buttonStyle(.borderedProminent)
                                     .controlSize(.mini)
                                     Button {
-                                        coordinator.dismissReceivedText(item.id)
+                                        coordinator.dismissReceivedText(item.transfer_id_hex)
                                     } label: {
                                         Image(systemName: "xmark")
                                             .foregroundStyle(.secondary)
@@ -754,10 +1247,12 @@ struct NearlaneiOSRootView: View {
                             .buttonStyle(.plain)
                         }
 
-                        if coordinator.isImportingMedia {
+                        if coordinator.isImportingMedia || coordinator.isSending {
                             HStack(spacing: 8) {
                                 ProgressView().controlSize(.small)
-                                Text(tr("Importing selected photos & videos…", "正在读取已选照片与视频…"))
+                                Text(coordinator.isImportingMedia
+                                     ? tr("Importing selected photos & videos…", "正在读取已选照片与视频…")
+                                     : tr("Transferring over QUIC mTLS 1.3…", "正在通过 QUIC mTLS 1.3 传输…"))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -805,11 +1300,11 @@ struct NearlaneiOSRootView: View {
                             Button(tr("Send", "发送")) {
                                 let target = coordinator.manualTargetAddr.trimmingCharacters(in: .whitespacesAndNewlines)
                                 if !target.isEmpty {
-                                    coordinator.dispatchStagedItems(toPeerName: target)
+                                    coordinator.sendStagedItems(to: target, displayName: target)
                                 }
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(coordinator.manualTargetAddr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .disabled(coordinator.manualTargetAddr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || coordinator.isSending)
                         }
                     } header: {
                         HStack {
@@ -823,7 +1318,7 @@ struct NearlaneiOSRootView: View {
                     }
                 }
 
-                // Nearby Discovered Devices
+                // Nearby Discovered Devices (real Rust mDNS)
                 Section(tr("Nearby Devices (LAN)", "附近发现的设备（局域网）")) {
                     if coordinator.discoveredPeers.isEmpty {
                         Label(String(localized: "doctor-no-peers"), systemImage: "wifi")
@@ -831,24 +1326,33 @@ struct NearlaneiOSRootView: View {
                     } else {
                         ForEach(coordinator.discoveredPeers) { peer in
                             HStack {
-                                Image(systemName: "laptopcomputer")
+                                Image(systemName: peer.is_fleet_hint ? "checkmark.shield.fill" : "laptopcomputer")
                                     .foregroundStyle(Color.nearlaneVermilionLight)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(peer.name).font(.body.weight(.medium))
-                                    Text(String(localized: "device-online"))
-                                        .font(.caption)
-                                        .foregroundStyle(.green)
+                                    Text(peer.device_name ?? peer.instance_id).font(.body.weight(.medium))
+                                    Text(peer.preferredAddress ?? "")
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                if !coordinator.stagedItems.isEmpty {
-                                    Button(tr("Send (\(coordinator.stagedItems.count))", "发送（\(coordinator.stagedItems.count) 项）")) {
-                                        coordinator.dispatchStagedItems(toPeerName: peer.name)
+                                if let addr = peer.preferredAddress, !coordinator.stagedItems.isEmpty {
+                                    Button(tr("Send (\(coordinator.stagedItems.count))", "发送（\(coordinator.stagedItems.count)）")) {
+                                        coordinator.manualTargetAddr = addr
+                                        coordinator.sendStagedItems(
+                                            to: addr,
+                                            displayName: peer.device_name ?? addr,
+                                            fleetSpkiHex: peer.known_spki_hash
+                                        )
                                     }
                                     .buttonStyle(.borderedProminent)
                                     .controlSize(.small)
+                                    .disabled(coordinator.isSending)
                                 } else {
-                                    Button(tr("Select Files", "选文件")) {
-                                        showFileImporter = true
+                                    Button(tr("Select", "选为目标")) {
+                                        if let addr = peer.preferredAddress {
+                                            coordinator.manualTargetAddr = addr
+                                            coordinator.statusBanner = tr("Selected \(peer.device_name ?? addr)", "已选定目标：\(peer.device_name ?? addr)")
+                                        }
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
@@ -858,10 +1362,11 @@ struct NearlaneiOSRootView: View {
                     }
                 }
 
+                // Fleet Pairing (Open 120s + Join URI)
                 Section(String(localized: "mode-fleet")) {
                     Label {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("ECDSA P-256 · TLS 1.3 mTLS")
+                            Text("ECDSA P-256 · TLS 1.3 mTLS · \(coordinator.fleetCount)")
                                 .font(.subheadline.weight(.medium))
                             Text(String(localized: "device-key-hardware"))
                                 .font(.caption).foregroundStyle(.secondary)
@@ -869,22 +1374,36 @@ struct NearlaneiOSRootView: View {
                     } icon: {
                         Image(systemName: "lock.shield.fill").foregroundStyle(Color.nearlaneVermilionLight)
                     }
-                    NavigationLink {
-                        Text(String(localized: "pair-title"))
-                    } label: {
-                        Label(String(localized: "pair-title"), systemImage: "qrcode.viewfinder")
-                    }
-                }
 
-                if !coordinator.pendingHandoffs.isEmpty {
-                    Section(tr("Outbox Transfers", "传输队列（Outbox）")) {
-                        ForEach(coordinator.pendingHandoffs) { item in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(item.target_device_name).font(.headline)
-                                Text("\(item.staged_relative_paths.count) \(tr("items", "项")) · \(formatBinaryBytes(item.total_bytes))")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
+                    HStack {
+                        Button(tr("Open 120s Pairing", "生成配对链接")) {
+                            coordinator.openPairingWindow()
                         }
+                        .buttonStyle(.bordered)
+                        if !coordinator.pairingUri.isEmpty {
+                            Button(tr("Copy URI", "复制链接")) {
+                                coordinator.copyText(coordinator.pairingUri, label: tr("pairing URI", "配对链接"))
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
+
+                    if !coordinator.pairingUri.isEmpty {
+                        Text(coordinator.pairingUri)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+
+                    HStack {
+                        TextField(tr("Paste nearlane://pair?... URI", "粘贴对方 nearlane://pair?... 链接"), text: $coordinator.pairJoinInput)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button(tr("Join", "加入")) {
+                            coordinator.joinPairingUri()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!coordinator.pairJoinInput.trimmingCharacters(in: .whitespaces).hasPrefix("nearlane://") || coordinator.isSending)
                     }
                 }
 
@@ -936,6 +1455,15 @@ struct NearlaneiOSRootView: View {
                 }
             }
             .navigationTitle(String(localized: "app-name"))
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        coordinator.refreshFromEngine()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+            }
         }
         .tint(Color.nearlaneVermilionLight)
         .fileImporter(

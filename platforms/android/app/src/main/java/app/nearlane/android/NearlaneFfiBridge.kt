@@ -1,11 +1,15 @@
 package app.nearlane.android
 
 import android.content.ContentResolver
+import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
+import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -45,11 +49,36 @@ data class ReceivedTextUiModel(
     val timestampMs: Long
 )
 
+data class ActiveTransferUiModel(
+    val transferIdHex: String,
+    val direction: String,
+    val peerName: String,
+    val itemNames: List<String>,
+    val status: String,
+    val bytesTransferred: Long,
+    val totalBytes: Long,
+    val entriesCompleted: Long,
+    val totalEntries: Long,
+    val speedBytesPerSec: Long,
+    val errorMessage: String?
+) {
+    val isActive: Boolean
+        get() = status == "connecting" || status == "waiting_approval" || status == "transferring" || status == "committing"
+}
+
+data class ReceivedFileUiModel(
+    val absolutePath: String,
+    val relativePath: String,
+    val name: String,
+    val sizeBytes: Long,
+    val modifiedMs: Long
+)
+
 data class UpdateInfoUi(
     val checking: Boolean = false,
     val checked: Boolean = false,
     val hasUpdate: Boolean = false,
-    val currentVersion: String = "0.1.0",
+    val currentVersion: String = "0.1.1",
     val latestVersion: String = "",
     val releaseUrl: String = "https://github.com/amemiya02/nearlane/releases/latest",
     val downloadUrl: String = "",
@@ -68,6 +97,8 @@ data class NearlaneUiState(
     val peers: List<PeerUiModel> = emptyList(),
     val guestOffers: List<GuestOfferUiModel> = emptyList(),
     val recentTexts: List<ReceivedTextUiModel> = emptyList(),
+    val transfers: List<ActiveTransferUiModel> = emptyList(),
+    val receivedFiles: List<ReceivedFileUiModel> = emptyList(),
     val fleetCount: Int = 1,
     val pairingUri: String = "",
     val statusBanner: String? = null,
@@ -134,6 +165,12 @@ object NearlaneFfiBridge {
 
     @JvmStatic
     external fun nativeDismissText(
+        handle: Long,
+        transferIdHex: String
+    )
+
+    @JvmStatic
+    external fun nativeDismissTransfer(
         handle: Long,
         transferIdHex: String
     )
@@ -427,6 +464,30 @@ object NearlaneRuntime {
             )
         }
 
+        val transfers = mutableListOf<ActiveTransferUiModel>()
+        val rawTransfers = obj.optJSONArray("transfers") ?: JSONArray()
+        for (i in 0 until rawTransfers.length()) {
+            val tr = rawTransfers.optJSONObject(i) ?: continue
+            val namesArr = tr.optJSONArray("item_names") ?: JSONArray()
+            val names = (0 until namesArr.length()).map { namesArr.optString(it) }
+            val errRaw = tr.optString("error_message", "").takeIf { it.isNotBlank() && it != "null" }
+            transfers.add(
+                ActiveTransferUiModel(
+                    transferIdHex = tr.optString("transfer_id_hex"),
+                    direction = tr.optString("direction", "receive"),
+                    peerName = tr.optString("peer_name", "Peer"),
+                    itemNames = names,
+                    status = tr.optString("status", "transferring"),
+                    bytesTransferred = tr.optLong("bytes_transferred", 0L),
+                    totalBytes = tr.optLong("total_bytes", 0L),
+                    entriesCompleted = tr.optLong("entries_completed", 0L),
+                    totalEntries = tr.optLong("total_entries", 0L),
+                    speedBytesPerSec = tr.optLong("speed_bytes_per_sec", 0L),
+                    errorMessage = errRaw
+                )
+            )
+        }
+
         // Prefer IPv4 reported by Rust interfaces if available
         var detectedIp = localIp
         if (detectedIp.isEmpty()) {
@@ -454,9 +515,129 @@ object NearlaneRuntime {
                 fleetCount = obj.optInt("fleet_count", 1),
                 peers = mergedByKey.values.toList(),
                 guestOffers = offers,
-                recentTexts = recentTexts
+                recentTexts = recentTexts,
+                transfers = transfers
             )
         }
+    }
+
+    private val exportedLock = Any()
+
+    /**
+     * Refresh engine snapshot AND mirror newly received files from app-private receiveDir into
+     * public Android `Download/Nearlane` / `Pictures/Nearlane` / `Movies/Nearlane` via MediaStore
+     * (zero storage permissions needed on Android 11+ / API 30+).
+     */
+    fun refreshAndSyncReceived(context: Context) {
+        refreshFromEngine()
+        val recvPath = _state.value.receiveDir
+        if (recvPath.isBlank()) return
+        val recvDir = File(recvPath)
+        if (!recvDir.isDirectory) return
+
+        val collected = mutableListOf<ReceivedFileUiModel>()
+        fun walk(dir: File, prefix: String, depth: Int) {
+            if (depth > 12) return
+            val children = dir.listFiles() ?: return
+            for (child in children) {
+                val name = child.name
+                if (name.startsWith(".")) continue // skip staging dirs & hidden tmp files
+                val rel = if (prefix.isEmpty()) name else "$prefix/$name"
+                if (child.isDirectory) {
+                    walk(child, rel, depth + 1)
+                } else if (child.isFile) {
+                    collected.add(
+                        ReceivedFileUiModel(
+                            absolutePath = child.absolutePath,
+                            relativePath = rel,
+                            name = name,
+                            sizeBytes = child.length(),
+                            modifiedMs = child.lastModified()
+                        )
+                    )
+                }
+            }
+        }
+        walk(recvDir, "", 0)
+        collected.sortByDescending { it.modifiedMs }
+
+        synchronized(exportedLock) {
+            val manifestFile = File(context.filesDir, "exported_media_v1.txt")
+            val exported = runCatching {
+                if (manifestFile.exists()) manifestFile.readLines().toMutableSet() else mutableSetOf()
+            }.getOrDefault(mutableSetOf())
+
+            var changed = false
+            for (item in collected) {
+                val key = "${item.relativePath}|${item.sizeBytes}|${item.modifiedMs}"
+                if (key in exported) continue
+                if (exportFileToPublicMediaStore(context, File(item.absolutePath), item.relativePath)) {
+                    exported.add(key)
+                    changed = true
+                }
+            }
+            if (changed) {
+                runCatching {
+                    manifestFile.writeText(exported.takeLast(500).joinToString("\n"))
+                }
+            }
+        }
+
+        _state.update { it.copy(receivedFiles = collected.take(25)) }
+    }
+
+    private fun exportFileToPublicMediaStore(context: Context, file: File, relPath: String): Boolean {
+        if (!file.isFile) return false
+        val ext = file.extension.lowercase()
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+        val isImage = mime.startsWith("image/")
+        val isVideo = mime.startsWith("video/")
+        val parentRel = relPath.substringBeforeLast('/', "").trim('/')
+
+        val collection: Uri
+        val targetRelPath: String
+        when {
+            isImage && parentRel.isEmpty() -> {
+                collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                targetRelPath = "${Environment.DIRECTORY_PICTURES}/Nearlane"
+            }
+            isVideo && parentRel.isEmpty() -> {
+                collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                targetRelPath = "${Environment.DIRECTORY_MOVIES}/Nearlane"
+            }
+            else -> {
+                collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                targetRelPath = if (parentRel.isEmpty()) {
+                    "${Environment.DIRECTORY_DOWNLOADS}/Nearlane"
+                } else {
+                    "${Environment.DIRECTORY_DOWNLOADS}/Nearlane/$parentRel"
+                }
+            }
+        }
+
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+            put(MediaStore.MediaColumns.MIME_TYPE, mime)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, targetRelPath)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val resolver = context.contentResolver
+        return runCatching {
+            val uri = resolver.insert(collection, values) ?: return false
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    file.inputStream().use { input ->
+                        input.copyTo(out, bufferSize = 64 * 1024)
+                    }
+                } ?: throw IllegalStateException("openOutputStream returned null")
+                val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                resolver.update(uri, done, null, null)
+                true
+            } catch (e: Exception) {
+                resolver.delete(uri, null, null)
+                false
+            }
+        }.getOrDefault(false)
     }
 
     /**

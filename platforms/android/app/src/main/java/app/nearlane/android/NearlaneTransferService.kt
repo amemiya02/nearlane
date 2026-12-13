@@ -64,15 +64,15 @@ class NearlaneTransferService : Service() {
             startNsdRegistrationAndDiscovery()
         }
         exec.scheduleWithFixedDelay(
-            { runCatching { NearlaneRuntime.refreshFromEngine() } },
-            800,
-            1500,
+            { runCatching { NearlaneRuntime.refreshAndSyncReceived(applicationContext) } },
+            600,
+            1000,
             TimeUnit.MILLISECONDS
         )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        NearlaneRuntime.refreshFromEngine()
+        poller?.execute { runCatching { NearlaneRuntime.refreshAndSyncReceived(applicationContext) } }
         return START_STICKY
     }
 
@@ -102,7 +102,7 @@ class NearlaneTransferService : Service() {
         }.getOrDefault(0L)
 
         NearlaneRuntime.nativeHandle = handle
-        NearlaneRuntime.refreshFromEngine()
+        NearlaneRuntime.refreshAndSyncReceived(applicationContext)
     }
 
     private fun startNsdRegistrationAndDiscovery() {

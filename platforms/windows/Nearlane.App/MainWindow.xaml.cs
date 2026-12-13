@@ -29,7 +29,7 @@ namespace Nearlane.App;
 /// </summary>
 public sealed partial class MainWindow : Window
 {
-    private const string CurrentVersion = "0.1.0";
+    private const string CurrentVersion = "0.1.1";
     private const string ReleasesUrl = "https://github.com/amemiya02/nearlane/releases/latest";
 
     private enum StagedItemKind { File, Folder, Text }
@@ -1420,19 +1420,34 @@ public sealed partial class MainWindow : Window
             FontFamily = new FontFamily("Consolas"),
             FontSize = 12
         };
+        var joinBox = new TextBox
+        {
+            PlaceholderText = "Paste another device's nearlane://pair?... URI to join / 粘贴对方配对链接以加入",
+            FontFamily = new FontFamily("Consolas"),
+            FontSize = 12
+        };
+
         var body = new StackPanel { Spacing = 10 };
         body.Children.Add(new TextBlock
         {
-            Text = $"Paste this URI on another Nearlane device within {expires} seconds to join your Fleet.\n请在 {expires} 秒内将下方配对链接粘贴到另一台 Nearlane 设备中完成配对：",
+            Text = $"Share this URI with another Nearlane device within {expires}s:\n请在 {expires} 秒内将下方链接发给另一台设备：",
             TextWrapping = TextWrapping.Wrap
         });
         body.Children.Add(uriBox);
+        body.Children.Add(new TextBlock
+        {
+            Text = "Or paste another device's pairing URI to join its Fleet:\n或粘贴对方的配对链接加入自有设备：",
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 6, 0, 0)
+        });
+        body.Children.Add(joinBox);
 
         var dialog = new ContentDialog
         {
             Title = "Pair Device / 配对新设备",
             Content = body,
             PrimaryButtonText = "Copy URI / 复制链接",
+            SecondaryButtonText = "Join / 加入配对",
             CloseButtonText = "Close / 关闭",
             XamlRoot = Content.XamlRoot
         };
@@ -1443,6 +1458,28 @@ public sealed partial class MainWindow : Window
             pkg.SetText(qrUri);
             Clipboard.SetContent(pkg);
             ShowBanner("Copied pairing URI to clipboard. / 已复制配对链接。", InfoBarSeverity.Success);
+        }
+        else if (res == ContentDialogResult.Secondary)
+        {
+            var targetUri = joinBox.Text.Trim();
+            if (string.IsNullOrEmpty(targetUri))
+            {
+                ShowBanner("Please paste a nearlane://pair?... URI first. / 请先粘贴配对链接。", InfoBarSeverity.Warning);
+                return;
+            }
+            ShowBanner("Pairing with peer... / 正在配对…");
+            var joinReq = WriteJsonRequest("PairJoinQr", w => w.WriteString("qr_uri", targetUri));
+            var joinResp = await Task.Run(() => NearlaneIpcNative.CallJson(joinReq));
+            OutputBox.Text = joinResp;
+            if (joinResp.Contains("\"kind\":\"Error\""))
+            {
+                ShowBanner($"Pairing failed: {ExtractIpcErrorMessage(joinResp)}", InfoBarSeverity.Error);
+            }
+            else
+            {
+                ShowBanner("Device paired into My Fleet! / 已成功加入自有设备名册！", InfoBarSeverity.Success);
+                await RefreshAllAsync();
+            }
         }
     }
 

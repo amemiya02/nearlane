@@ -193,6 +193,73 @@ pub unsafe extern "C" fn nearlane_mobile_start(
     }
 }
 
+/// Start an embedded mobile `NearlaneEngine` with an explicit user-visible `receive_dir`
+/// (e.g. iOS `Documents/Nearlane` exposed in the Files app).
+///
+/// # Safety
+/// All non-null pointers must be valid null-terminated UTF-8 strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nearlane_mobile_start_with_dirs(
+    data_dir: *const c_char,
+    receive_dir: *const c_char,
+    device_name: *const c_char,
+    enable_mdns: bool,
+) -> *mut MobileNodeHandle {
+    if data_dir.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Ok(dir_str) = unsafe { CStr::from_ptr(data_dir) }.to_str() else {
+        return std::ptr::null_mut();
+    };
+    let recv_str = if receive_dir.is_null() {
+        None
+    } else {
+        unsafe { CStr::from_ptr(receive_dir) }
+            .to_str()
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    let name = if device_name.is_null() {
+        None
+    } else {
+        unsafe { CStr::from_ptr(device_name) }
+            .to_str()
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+
+    let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    else {
+        return std::ptr::null_mut();
+    };
+
+    let cfg = EngineConfig {
+        data_dir: PathBuf::from(dir_str),
+        bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        listen_port: None,
+        device_name: name,
+        enable_mdns,
+        enable_keepalive: false,
+        space_reserve_bytes: 32 * 1024 * 1024,
+    };
+
+    match runtime.block_on(NearlaneEngine::start(cfg)) {
+        Ok(engine) => {
+            let target_recv = recv_str
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(dir_str).join("received"));
+            let _ = engine.set_default_receive_dir(target_recv);
+            Box::into_raw(Box::new(MobileNodeHandle { runtime, engine }))
+        }
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
 /// Stop and release a `MobileNodeHandle`.
 ///
 /// # Safety
@@ -214,25 +281,125 @@ pub unsafe extern "C" fn nearlane_mobile_stop(handle: *mut MobileNodeHandle) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nearlane_mobile_status_json(handle: *const MobileNodeHandle) -> *mut c_char {
     if handle.is_null() {
-        return std::ptr::null_mut();
+        return to_cstring(r#"{"running":false}"#.to_string());
     }
     let node = unsafe { &*handle };
     let settings = node.engine.settings.read().clone();
+    let doctor = node.engine.link_doctor_report();
+    let receive_dir = node
+        .engine
+        .policy
+        .read()
+        .default_root
+        .to_string_lossy()
+        .into_owned();
+    let history = node.engine.store.list_history(20).unwrap_or_default();
     let val = serde_json::json!({
+        "running": true,
         "version": env!("CARGO_PKG_VERSION"),
         "device_name": settings.device_name,
         "device_id": node.engine.device_id().to_hex(),
         "spki_hash": node.engine.spki_hash().to_hex(),
         "listen_port": node.engine.listen_addr.port(),
+        "visibility": settings.visibility,
+        "receive_dir": receive_dir,
         "fleet_count": node.engine.fleet_members().len(),
+        "fleet_members": node.engine.fleet_members(),
         "peers": node.engine.discovered_peers(),
         "pending_guest_offers": node.engine.pending_guest_offers(),
         "recent_texts": node.engine.recent_texts(),
         "transfers": node.engine.active_transfers(),
+        "interfaces": doctor.interfaces,
+        "history": history,
     });
     CString::new(val.to_string())
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
+}
+
+/// Update visibility mode (`"Everyone"`, `"FleetOnly"`, `"Stealth"`).
+///
+/// # Safety
+/// `handle` and `mode` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nearlane_mobile_set_visibility(
+    handle: *const MobileNodeHandle,
+    mode: *const c_char,
+) -> bool {
+    if handle.is_null() || mode.is_null() {
+        return false;
+    }
+    let node = unsafe { &*handle };
+    let Ok(mode_str) = unsafe { CStr::from_ptr(mode) }.to_str() else {
+        return false;
+    };
+    let parsed = match mode_str {
+        "Everyone" => nearlane_discovery::VisibilityMode::Everyone,
+        "FleetOnly" => nearlane_discovery::VisibilityMode::FleetOnly,
+        "Stealth" => nearlane_discovery::VisibilityMode::Stealth,
+        _ => return false,
+    };
+    node.engine.set_visibility(parsed).is_ok()
+}
+
+/// Accept or decline a pending Guest transfer offer (6-digit SAS verification).
+///
+/// # Safety
+/// `handle` and `offer_id` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nearlane_mobile_guest_respond(
+    handle: *const MobileNodeHandle,
+    offer_id: *const c_char,
+    accept: bool,
+    block_peer: bool,
+) -> bool {
+    if handle.is_null() || offer_id.is_null() {
+        return false;
+    }
+    let node = unsafe { &*handle };
+    let Ok(oid) = unsafe { CStr::from_ptr(offer_id) }.to_str() else {
+        return false;
+    };
+    node.engine.respond_guest_offer(oid, accept, block_peer).is_ok()
+}
+
+/// Join a Fleet device using a `nearlane://pair?...` QR URI. Free result with `nearlane_mobile_free_string`.
+///
+/// # Safety
+/// All non-null pointers must be valid UTF-8 C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nearlane_mobile_pair_join(
+    handle: *const MobileNodeHandle,
+    qr_uri: *const c_char,
+    override_addr: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() || qr_uri.is_null() {
+        return to_cstring(r#"{"ok":false,"error":"invalid arguments"}"#.to_string());
+    }
+    let node = unsafe { &*handle };
+    let Ok(uri) = unsafe { CStr::from_ptr(qr_uri) }.to_str() else {
+        return to_cstring(r#"{"ok":false,"error":"invalid utf8"}"#.to_string());
+    };
+    let ov = if override_addr.is_null() {
+        None
+    } else {
+        unsafe { CStr::from_ptr(override_addr) }
+            .to_str()
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| s.trim().parse::<SocketAddr>().ok())
+    };
+    match node.runtime.block_on(node.engine.pair_via_qr(uri, ov)) {
+        Ok(member) => to_cstring(
+            serde_json::json!({
+                "ok": true,
+                "device_name": member.device_name,
+                "spki_hash": member.spki_hash.to_hex(),
+            })
+            .to_string(),
+        ),
+        Err(e) => to_cstring(serde_json::json!({"ok": false, "error": e.to_string()}).to_string()),
+    }
 }
 
 /// Open a 120-second pairing window and return QR URI string. Free with `nearlane_mobile_free_string`.
@@ -372,6 +539,24 @@ pub unsafe extern "C" fn nearlane_mobile_dismiss_text(
     let node = unsafe { &*handle };
     if let Ok(tid) = unsafe { CStr::from_ptr(transfer_id_hex) }.to_str() {
         node.engine.dismiss_text(tid);
+    }
+}
+
+/// Dismiss a finished or failed transfer banner from the live progress list.
+///
+/// # Safety
+/// `handle` and `transfer_id_hex` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nearlane_mobile_dismiss_transfer(
+    handle: *const MobileNodeHandle,
+    transfer_id_hex: *const c_char,
+) {
+    if handle.is_null() || transfer_id_hex.is_null() {
+        return;
+    }
+    let node = unsafe { &*handle };
+    if let Ok(tid) = unsafe { CStr::from_ptr(transfer_id_hex) }.to_str() {
+        node.engine.dismiss_transfer(tid);
     }
 }
 
@@ -727,6 +912,25 @@ pub mod android_jni {
         let _ = std::panic::catch_unwind(|| {
             let node = unsafe { &*(handle as *const MobileNodeHandle) };
             node.engine.dismiss_text(&tid);
+        });
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_nearlane_android_NearlaneFfiBridge_nativeDismissTransfer(
+        mut env: JNIEnv,
+        _class: JClass,
+        handle: jlong,
+        transfer_id_hex: JString,
+    ) {
+        if handle == 0 {
+            return;
+        }
+        let Some(tid) = jstr_opt(&mut env, &transfer_id_hex) else {
+            return;
+        };
+        let _ = std::panic::catch_unwind(|| {
+            let node = unsafe { &*(handle as *const MobileNodeHandle) };
+            node.engine.dismiss_transfer(&tid);
         });
     }
 }

@@ -1,20 +1,24 @@
 //! Nearlane Native Linux Desktop Client (`app.nearlane.Nearlane`) — Rust + gtk4-rs + libadwaita-rs (§4.1, §7.2).
 //!
+//! - Automatically launches bundled `nearlaned` if not already running and cleans it up on exit.
 //! - Uses Fluent (`nearlane_core::Localizer`) directly for `en` & `zh-Hans` (§10.6).
-//! - Communicates exclusively with `nearlaned` over `$XDG_RUNTIME_DIR/nearlane/daemon.sock` (or Flatpak path).
-//! - Provides 4-category sending (Files / Folder / Text / Clipboard), staged selection queue,
-//!   nearby mDNS peer list, received text/clipboard inbox with one-click copy, and manual update link.
+//! - Full feature parity: 4-category sending (Files / Folder / Text / Clipboard), window drag-and-drop,
+//!   staged queue, live transfer progress/speed/errors, incoming 6-digit SAS Guest approval,
+//!   received text/clipboard inbox with one-click copy, Fleet pairing (open + join), and manual update link.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
-use nearlane_core::{Locale, Localizer, ReceivedTextItem};
+use nearlane_core::{
+    ActiveTransferInfo, Locale, Localizer, PendingGuestOfferInfo, ReceivedTextItem,
+};
 use nearlane_discovery::{DiscoveredPeer, VisibilityMode};
 use nearlane_ipc::{DaemonStatus, IpcClient, IpcRequest, IpcResponse, default_ipc_endpoint};
 
@@ -39,11 +43,15 @@ struct StagedItem {
 enum UiUpdate {
     Snapshot {
         status: Option<DaemonStatus>,
+        lan_addr: Option<String>,
         peers: Vec<DiscoveredPeer>,
+        guest_offers: Vec<PendingGuestOfferInfo>,
         texts: Vec<ReceivedTextItem>,
+        transfers: Vec<ActiveTransferInfo>,
         error: Option<String>,
     },
     Banner(String),
+    PairingOpened(String),
     SendFinished {
         ok: bool,
         message: String,
@@ -68,6 +76,45 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KiB", f / 1024.0)
     } else {
         format!("{bytes} B")
+    }
+}
+
+fn locate_nearlaned_binary() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("nearlaned");
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from("nearlaned")
+}
+
+fn spawn_local_daemon_if_needed(ep: &PathBuf) -> Option<Child> {
+    // Quick check if daemon is already listening
+    if let Ok(rt) = tokio::runtime::Runtime::new() {
+        let up = rt.block_on(async { IpcClient::connect(ep, "nearlane-linux-probe").await.is_ok() });
+        if up {
+            return None;
+        }
+    }
+    let bin = locate_nearlaned_binary();
+    Command::new(bin)
+        .arg("--ipc-path")
+        .arg(ep)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+}
+
+fn default_receive_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        PathBuf::from(home).join("Downloads").join("Nearlane")
+    } else {
+        std::env::temp_dir().join("Nearlane")
     }
 }
 
@@ -110,21 +157,50 @@ fn trigger_refresh(ep: PathBuf, tx: mpsc::Sender<UiUpdate>) {
                         Ok(IpcResponse::Peers(p)) => p,
                         _ => Vec::new(),
                     };
+                    let guest_offers = match cli.call(&IpcRequest::GuestList).await {
+                        Ok(IpcResponse::GuestOffers(g)) => g,
+                        _ => Vec::new(),
+                    };
                     let texts = match cli.call(&IpcRequest::RecentTexts).await {
                         Ok(IpcResponse::RecentTexts(t)) => t,
                         _ => Vec::new(),
                     };
+                    let transfers = match cli.call(&IpcRequest::Transfers).await {
+                        Ok(IpcResponse::Transfers(tr)) => tr,
+                        _ => Vec::new(),
+                    };
+                    let lan_addr = match cli.call(&IpcRequest::LinkDoctor).await {
+                        Ok(IpcResponse::Doctor(doc)) => doc
+                            .interfaces
+                            .iter()
+                            .find(|i| !i.is_link_local_v6 && i.ip.is_ipv4())
+                            .or_else(|| doc.interfaces.first())
+                            .map(|i| {
+                                if i.ip.is_ipv6() {
+                                    format!("[{}]:{}", i.ip, doc.listen_port)
+                                } else {
+                                    format!("{}:{}", i.ip, doc.listen_port)
+                                }
+                            }),
+                        _ => None,
+                    };
                     UiUpdate::Snapshot {
                         status,
+                        lan_addr,
                         peers,
+                        guest_offers,
                         texts,
+                        transfers,
                         error: None,
                     }
                 }
                 Err(e) => UiUpdate::Snapshot {
                     status: None,
+                    lan_addr: None,
                     peers: Vec::new(),
+                    guest_offers: Vec::new(),
                     texts: Vec::new(),
+                    transfers: Vec::new(),
                     error: Some(format!("nearlaned offline ({}): {e}", ep.display())),
                 },
             }
@@ -240,6 +316,13 @@ fn send_staged_async(
     });
 }
 
+fn is_active_transfer(t: &ActiveTransferInfo) -> bool {
+    matches!(
+        t.status.as_str(),
+        "connecting" | "waiting_approval" | "transferring" | "committing"
+    )
+}
+
 fn main() {
     let app = adw::Application::builder().application_id(APP_ID).build();
     app.connect_activate(build_ui);
@@ -252,27 +335,43 @@ fn build_ui(app: &adw::Application) {
     let ep = default_ipc_endpoint();
     let (tx, rx) = mpsc::channel::<UiUpdate>();
 
+    // Auto-start bundled `nearlaned` if offline
+    let managed_daemon: Rc<RefCell<Option<Child>>> =
+        Rc::new(RefCell::new(spawn_local_daemon_if_needed(&ep)));
+
     let staged: Rc<RefCell<Vec<StagedItem>>> = Rc::new(RefCell::new(Vec::new()));
     let next_id: Rc<RefCell<u64>> = Rc::new(RefCell::new(1));
     let peers_state: Rc<RefCell<Vec<DiscoveredPeer>>> = Rc::new(RefCell::new(Vec::new()));
+    let lan_addr_state: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+    let has_active_transfers: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
 
     let header = adw::HeaderBar::new();
     let title = adw::WindowTitle::new(
         &l10n.tr("app-name", &[]),
-        tr(locale, "Connecting to nearlaned…", "正在连接 nearlaned…"),
+        tr(locale, "Starting local nearlaned engine…", "正在启动本地 nearlaned 引擎…"),
     );
     header.set_title_widget(Some(&title));
 
+    let open_recv_btn = gtk4::Button::from_icon_name("folder-open-symbolic");
+    open_recv_btn.set_tooltip_text(Some(tr(
+        locale,
+        "Open ~/Downloads/Nearlane",
+        "打开接收目录 ~/Downloads/Nearlane",
+    )));
+    let copy_addr_btn = gtk4::Button::from_icon_name("edit-copy-symbolic");
+    copy_addr_btn.set_tooltip_text(Some(tr(locale, "Copy LAN IP:Port", "复制本机 IP:端口")));
     let refresh_btn = gtk4::Button::from_icon_name("view-refresh-symbolic");
     refresh_btn.set_tooltip_text(Some(tr(locale, "Refresh", "刷新")));
     header.pack_end(&refresh_btn);
+    header.pack_end(&open_recv_btn);
+    header.pack_end(&copy_addr_btn);
 
     let scrolled = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
         .vexpand(true)
         .build();
 
-    let clamp = adw::Clamp::builder().maximum_size(780).build();
+    let clamp = adw::Clamp::builder().maximum_size(820).build();
     let content = gtk4::Box::new(gtk4::Orientation::Vertical, 16);
     content.set_margin_top(18);
     content.set_margin_bottom(24);
@@ -287,7 +386,33 @@ fn build_ui(app: &adw::Application) {
     banner_label.add_css_class("caption");
     content.append(&banner_label);
 
-    // 1. Received Text & Clipboard Inbox
+    // 1. Live Transfer Progress & Error Cards
+    let transfers_frame = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    transfers_frame.set_visible(false);
+    let transfers_heading = gtk4::Label::new(Some(tr(locale, "Transfers", "实时传输进度")));
+    transfers_heading.set_xalign(0.0);
+    transfers_heading.add_css_class("heading");
+    let transfers_list = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    transfers_frame.append(&transfers_heading);
+    transfers_frame.append(&transfers_list);
+    content.append(&transfers_frame);
+
+    // 2. Incoming Guest Transfer Offers (6-digit SAS Approval)
+    let guest_frame = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    guest_frame.set_visible(false);
+    let guest_heading = gtk4::Label::new(Some(tr(
+        locale,
+        "Incoming Guest Transfers (SAS Verification)",
+        "待确认的传入传输（6 位 SAS 校验）",
+    )));
+    guest_heading.set_xalign(0.0);
+    guest_heading.add_css_class("heading");
+    let guest_list = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    guest_frame.append(&guest_heading);
+    guest_frame.append(&guest_list);
+    content.append(&guest_frame);
+
+    // 3. Received Text & Clipboard Inbox
     let inbox_frame = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     inbox_frame.set_visible(false);
     let inbox_heading = gtk4::Label::new(Some(tr(
@@ -302,11 +427,11 @@ fn build_ui(app: &adw::Application) {
     inbox_frame.append(&inbox_list);
     content.append(&inbox_frame);
 
-    // 2. 4-Category Send Tiles (Files / Folder / Text / Clipboard)
+    // 4. 4-Category Send Tiles (Files / Folder / Text / Clipboard) + Window Drag-and-Drop hint
     let send_heading = gtk4::Label::new(Some(tr(
         locale,
-        "Select Content to Send",
-        "选择要发送的内容",
+        "Select Content to Send (or drag & drop files/folders onto window)",
+        "选择要发送的内容（支持直接拖放文件/文件夹到窗口）",
     )));
     send_heading.set_xalign(0.0);
     send_heading.add_css_class("heading");
@@ -357,7 +482,7 @@ fn build_ui(app: &adw::Application) {
     target_row.append(&send_target_btn);
     content.append(&target_row);
 
-    // 3. Nearby Discovered Devices
+    // 5. Nearby Discovered Devices
     let peers_heading = gtk4::Label::new(Some(tr(
         locale,
         "Nearby Devices (LAN mDNS)",
@@ -369,7 +494,51 @@ fn build_ui(app: &adw::Application) {
     content.append(&peers_heading);
     content.append(&peers_list);
 
-    // 4. Visibility switcher row (Everyone / Fleet Only / Stealth)
+    // 6. Fleet Pairing (Open 120s + Join URI)
+    let pair_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    let pair_heading = gtk4::Label::new(Some(tr(
+        locale,
+        "My Fleet Pairing (Zero-Confirmation Transfer)",
+        "自有设备配对（免确认直传）",
+    )));
+    pair_heading.set_xalign(0.0);
+    pair_heading.add_css_class("heading");
+
+    let pair_open_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let pair_open_btn = gtk4::Button::with_label(tr(locale, "Open 120s Pairing", "生成配对链接"));
+    let pair_copy_btn = gtk4::Button::with_label(tr(locale, "Copy URI", "复制配对链接"));
+    pair_copy_btn.set_visible(false);
+    pair_open_row.append(&pair_open_btn);
+    pair_open_row.append(&pair_copy_btn);
+
+    let pair_uri_label = gtk4::Label::new(None);
+    pair_uri_label.set_xalign(0.0);
+    pair_uri_label.set_wrap(true);
+    pair_uri_label.set_selectable(true);
+    pair_uri_label.set_visible(false);
+    pair_uri_label.add_css_class("caption");
+
+    let pair_join_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let pair_join_entry = gtk4::Entry::builder()
+        .placeholder_text(tr(
+            locale,
+            "Paste peer's nearlane://pair?... URI",
+            "粘贴对方的 nearlane://pair?... 配对链接",
+        ))
+        .hexpand(true)
+        .build();
+    let pair_join_btn = gtk4::Button::with_label(tr(locale, "Join", "加入配对"));
+    pair_join_btn.add_css_class("suggested-action");
+    pair_join_row.append(&pair_join_entry);
+    pair_join_row.append(&pair_join_btn);
+
+    pair_box.append(&pair_heading);
+    pair_box.append(&pair_open_row);
+    pair_box.append(&pair_uri_label);
+    pair_box.append(&pair_join_row);
+    content.append(&pair_box);
+
+    // 7. Visibility switcher row (Everyone / Fleet Only / Stealth)
     let vis_group = adw::PreferencesGroup::builder()
         .title(l10n.tr("mode-fleet", &[]))
         .build();
@@ -403,11 +572,13 @@ fn build_ui(app: &adw::Application) {
     vis_group.add(&vis_row);
     content.append(&vis_group);
 
-    // 5. Actions: Link Doctor, Diagnostics Export, Manual Update Check
+    // 8. Actions: Restart Engine, Diagnostics Export, Manual Update Check
     let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
     actions.set_halign(gtk4::Align::Center);
+    let restart_btn = gtk4::Button::with_label(tr(locale, "Restart Engine", "重启本地引擎"));
     let diag_btn = gtk4::Button::with_label(&l10n.tr("action-export-diag", &[]));
     let update_btn = gtk4::Button::with_label(&l10n.tr("action-check-updates", &[]));
+    actions.append(&restart_btn);
     actions.append(&diag_btn);
     actions.append(&update_btn);
     content.append(&actions);
@@ -421,10 +592,22 @@ fn build_ui(app: &adw::Application) {
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
-        .default_width(780)
-        .default_height(640)
+        .default_width(820)
+        .default_height(700)
         .content(&toolbar_view)
         .build();
+
+    // Cleanly stop managed child daemon on window close
+    {
+        let daemon_close = Rc::clone(&managed_daemon);
+        window.connect_close_request(move |_| {
+            if let Some(mut child) = daemon_close.borrow_mut().take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            gtk4::glib::Propagation::Proceed
+        });
+    }
 
     // Helper: rebuild staged queue list UI
     let rebuild_staged: Rc<dyn Fn()> = {
@@ -502,6 +685,86 @@ fn build_ui(app: &adw::Application) {
             rebuild();
         })
     };
+
+    // Window-wide Drag & Drop for files and folders
+    {
+        let drop_target = gtk4::DropTarget::new(
+            gtk4::gdk::FileList::static_type(),
+            gtk4::gdk::DragAction::COPY,
+        );
+        let push_drop = Rc::clone(&push_staged);
+        let banner_drop = banner_label.clone();
+        drop_target.connect_drop(move |_target, value, _x, _y| {
+            if let Ok(list) = value.get::<gtk4::gdk::FileList>() {
+                let mut added = 0usize;
+                for file in list.files() {
+                    if let Some(path) = file.path() {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                        let is_dir = path.is_dir();
+                        let badge = if is_dir {
+                            tr(locale, "Folder", "文件夹")
+                        } else {
+                            tr(locale, "File", "文件")
+                        };
+                        let kind = if is_dir {
+                            StagedKind::Folder(path.to_string_lossy().into_owned())
+                        } else {
+                            StagedKind::File(path.to_string_lossy().into_owned())
+                        };
+                        push_drop(name, badge.to_string(), kind);
+                        added += 1;
+                    }
+                }
+                if added > 0 {
+                    banner_drop.set_text(&match locale {
+                        Locale::ZhHans => format!("已通过拖放添加 {added} 个项目到待发送队列。"),
+                        Locale::En => format!("Added {added} dropped item(s) to send queue."),
+                    });
+                    banner_drop.set_visible(true);
+                    return true;
+                }
+            }
+            false
+        });
+        content.add_controller(drop_target);
+    }
+
+    // Copy local IP:Port button
+    {
+        let lan_c = Rc::clone(&lan_addr_state);
+        let banner_c = banner_label.clone();
+        copy_addr_btn.connect_clicked(move |_| {
+            let addr = lan_c.borrow().clone();
+            if addr.is_empty() {
+                banner_c.set_text(tr(
+                    locale,
+                    "LAN address not detected yet.",
+                    "暂未检测到本机局域网地址。",
+                ));
+            } else if let Some(display) = gtk4::gdk::Display::default() {
+                display.clipboard().set_text(&addr);
+                banner_c.set_text(&match locale {
+                    Locale::ZhHans => format!("已复制本机地址：{addr}"),
+                    Locale::En => format!("Copied local address: {addr}"),
+                });
+            }
+            banner_c.set_visible(true);
+        });
+    }
+
+    // Open ~/Downloads/Nearlane button
+    {
+        let win = window.clone();
+        open_recv_btn.connect_clicked(move |_| {
+            let dir = default_receive_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let uri = format!("file://{}", dir.display());
+            gtk4::UriLauncher::new(&uri).launch(Some(&win), gtk4::gio::Cancellable::NONE, |_| {});
+        });
+    }
 
     // Clear staged button
     {
@@ -642,11 +905,7 @@ fn build_ui(app: &adw::Application) {
                     .to_string();
                 let trimmed = raw.trim().to_string();
                 if !trimmed.is_empty() {
-                    let preview: String = trimmed
-                        .replace('\n', " ")
-                        .chars()
-                        .take(44)
-                        .collect();
+                    let preview: String = trimmed.replace('\n', " ").chars().take(44).collect();
                     push_c(
                         preview,
                         tr(locale, "Text", "文本").to_string(),
@@ -744,6 +1003,105 @@ fn build_ui(app: &adw::Application) {
         });
     }
 
+    // Pairing Open / Copy / Join
+    {
+        let ep_p = ep.clone();
+        let tx_p = tx.clone();
+        pair_open_btn.connect_clicked(move |_| {
+            let ep_c = ep_p.clone();
+            let tx_c = tx_p.clone();
+            std::thread::spawn(move || {
+                if let Ok(rt) = tokio::runtime::Runtime::new() {
+                    let _ = rt.block_on(async {
+                        if let Ok(mut cli) = IpcClient::connect(&ep_c, "nearlane-linux-gtk").await {
+                            if let Ok(IpcResponse::PairingStarted(info)) =
+                                cli.call(&IpcRequest::PairOpen).await
+                            {
+                                let _ = tx_c.send(UiUpdate::PairingOpened(info.qr_uri));
+                            }
+                        }
+                    });
+                }
+            });
+        });
+
+        let uri_lbl = pair_uri_label.clone();
+        let banner_cp = banner_label.clone();
+        pair_copy_btn.connect_clicked(move |_| {
+            let uri = uri_lbl.text().to_string();
+            if !uri.is_empty() {
+                if let Some(display) = gtk4::gdk::Display::default() {
+                    display.clipboard().set_text(&uri);
+                    banner_cp.set_text(tr(locale, "Copied pairing URI.", "已复制配对链接。"));
+                    banner_cp.set_visible(true);
+                }
+            }
+        });
+
+        let ep_j = ep.clone();
+        let tx_j = tx.clone();
+        let join_entry = pair_join_entry.clone();
+        pair_join_btn.connect_clicked(move |_| {
+            let uri = join_entry.text().trim().to_string();
+            if uri.is_empty() {
+                return;
+            }
+            join_entry.set_text("");
+            let ep_c = ep_j.clone();
+            let tx_c = tx_j.clone();
+            std::thread::spawn(move || {
+                if let Ok(rt) = tokio::runtime::Runtime::new() {
+                    let _ = rt.block_on(async {
+                        if let Ok(mut cli) = IpcClient::connect(&ep_c, "nearlane-linux-gtk").await {
+                            match cli
+                                .call(&IpcRequest::PairJoinQr {
+                                    qr_uri: uri,
+                                    override_addr: None,
+                                })
+                                .await
+                            {
+                                Ok(IpcResponse::FleetMember(m)) => {
+                                    let _ = tx_c.send(UiUpdate::Banner(format!(
+                                        "{}: {}",
+                                        tr(locale, "Paired with", "已配对设备"),
+                                        m.device_name
+                                    )));
+                                    trigger_refresh(ep_c.clone(), tx_c.clone());
+                                }
+                                Ok(IpcResponse::Error { message, .. }) => {
+                                    let _ = tx_c.send(UiUpdate::Banner(message));
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                }
+            });
+        });
+    }
+
+    // Restart Engine button
+    {
+        let ep_rst = ep.clone();
+        let tx_rst = tx.clone();
+        let daemon_rst = Rc::clone(&managed_daemon);
+        let banner_rst = banner_label.clone();
+        restart_btn.connect_clicked(move |_| {
+            if let Some(mut child) = daemon_rst.borrow_mut().take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            *daemon_rst.borrow_mut() = spawn_local_daemon_if_needed(&ep_rst);
+            banner_rst.set_text(tr(
+                locale,
+                "Restarted local nearlaned engine.",
+                "已重新启动本地 nearlaned 引擎。",
+            ));
+            banner_rst.set_visible(true);
+            trigger_refresh(ep_rst.clone(), tx_rst.clone());
+        });
+    }
+
     // Diagnostics Export
     {
         let ep_diag = ep.clone();
@@ -796,25 +1154,55 @@ fn build_ui(app: &adw::Application) {
         });
     }
 
-    // Poll background updates on GTK main loop
+    // Poll background updates & adaptive refresh timer on GTK main loop
     {
         let title = title.clone();
         let banner_label = banner_label.clone();
+        let transfers_frame = transfers_frame.clone();
+        let transfers_list = transfers_list.clone();
+        let guest_frame = guest_frame.clone();
+        let guest_list = guest_list.clone();
         let inbox_frame = inbox_frame.clone();
         let inbox_list = inbox_list.clone();
         let peers_list = peers_list.clone();
+        let pair_uri_label = pair_uri_label.clone();
+        let pair_copy_btn = pair_copy_btn.clone();
         let target_entry = target_entry.clone();
         let staged = Rc::clone(&staged);
         let rebuild_staged = Rc::clone(&rebuild_staged);
         let peers_state = Rc::clone(&peers_state);
+        let lan_addr_state = Rc::clone(&lan_addr_state);
+        let has_active_transfers = Rc::clone(&has_active_transfers);
         let ep_cb = ep.clone();
         let tx_cb = tx.clone();
+        let last_poll = Rc::new(RefCell::new(Instant::now() - Duration::from_secs(10)));
 
         gtk4::glib::timeout_add_local(Duration::from_millis(120), move || {
+            let poll_interval = if *has_active_transfers.borrow() {
+                Duration::from_millis(600)
+            } else {
+                Duration::from_millis(2500)
+            };
+            if last_poll.borrow().elapsed() >= poll_interval {
+                *last_poll.borrow_mut() = Instant::now();
+                trigger_refresh(ep_cb.clone(), tx_cb.clone());
+            }
+
             while let Ok(msg) = rx.try_recv() {
                 match msg {
                     UiUpdate::Banner(text) => {
                         banner_label.set_text(&text);
+                        banner_label.set_visible(true);
+                    }
+                    UiUpdate::PairingOpened(uri) => {
+                        pair_uri_label.set_text(&uri);
+                        pair_uri_label.set_visible(true);
+                        pair_copy_btn.set_visible(true);
+                        banner_label.set_text(tr(
+                            locale,
+                            "Pairing window open (120s).",
+                            "配对窗口已开启（120 秒有效）。",
+                        ));
                         banner_label.set_visible(true);
                     }
                     UiUpdate::SendFinished {
@@ -832,20 +1220,234 @@ fn build_ui(app: &adw::Application) {
                     }
                     UiUpdate::Snapshot {
                         status,
+                        lan_addr,
                         peers,
+                        guest_offers,
                         texts,
+                        transfers,
                         error,
                     } => {
+                        if let Some(addr) = lan_addr.clone() {
+                            *lan_addr_state.borrow_mut() = addr;
+                        }
                         if let Some(st) = status {
+                            let addr_part = lan_addr
+                                .map(|a| format!(" · {a}"))
+                                .unwrap_or_else(|| format!(" · UDP {}", st.listen_port));
                             title.set_subtitle(&format!(
-                                "{} · UDP {} · Fleet {}",
-                                st.device_name, st.listen_port, st.fleet_count
+                                "{}{addr_part} · Fleet {}",
+                                st.device_name, st.fleet_count
                             ));
                         } else if let Some(err) = error {
                             title.set_subtitle(&err);
                         }
 
-                        // Update Received Text Inbox
+                        // 1. Live Transfer Progress Cards
+                        *has_active_transfers.borrow_mut() =
+                            transfers.iter().any(is_active_transfer);
+                        while let Some(child) = transfers_list.first_child() {
+                            transfers_list.remove(&child);
+                        }
+                        transfers_frame.set_visible(!transfers.is_empty());
+                        for t in transfers.into_iter().take(4) {
+                            let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+                            card.set_margin_top(6);
+                            card.set_margin_bottom(6);
+                            card.set_margin_start(10);
+                            card.set_margin_end(10);
+                            card.add_css_class("card");
+
+                            let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                            let arrow = if t.direction == "send" { "→" } else { "←" };
+                            let head = gtk4::Label::new(Some(&format!(
+                                "{arrow} {} · [{}]",
+                                t.peer_name, t.status
+                            )));
+                            head.set_xalign(0.0);
+                            head.set_hexpand(true);
+                            head.add_css_class("heading");
+                            top.append(&head);
+
+                            if !is_active_transfer(&t) {
+                                let dismiss_btn =
+                                    gtk4::Button::from_icon_name("window-close-symbolic");
+                                dismiss_btn.add_css_class("flat");
+                                let tid = t.transfer_id_hex.clone();
+                                let ep_d = ep_cb.clone();
+                                let tx_d = tx_cb.clone();
+                                dismiss_btn.connect_clicked(move |_| {
+                                    let ep_c = ep_d.clone();
+                                    let tx_c = tx_d.clone();
+                                    let tid_c = tid.clone();
+                                    std::thread::spawn(move || {
+                                        if let Ok(rt) = tokio::runtime::Runtime::new() {
+                                            let _ = rt.block_on(async {
+                                                if let Ok(mut cli) =
+                                                    IpcClient::connect(&ep_c, "nearlane-linux-gtk")
+                                                        .await
+                                                {
+                                                    let _ = cli
+                                                        .call(&IpcRequest::DismissTransfer {
+                                                            transfer_id_hex: tid_c,
+                                                        })
+                                                        .await;
+                                                }
+                                            });
+                                        }
+                                        trigger_refresh(ep_c, tx_c);
+                                    });
+                                });
+                                top.append(&dismiss_btn);
+                            }
+                            card.append(&top);
+
+                            let frac = if t.total_bytes > 0 {
+                                (t.bytes_transferred as f64 / t.total_bytes as f64).clamp(0.0, 1.0)
+                            } else if t.status == "completed" {
+                                1.0
+                            } else {
+                                0.0
+                            };
+                            let bar = gtk4::ProgressBar::new();
+                            bar.set_fraction(frac);
+                            card.append(&bar);
+
+                            let speed_str = if t.speed_bytes_per_sec > 0 && is_active_transfer(&t) {
+                                format!(" · {}/s", format_bytes(t.speed_bytes_per_sec))
+                            } else {
+                                String::new()
+                            };
+                            let meta = gtk4::Label::new(Some(&format!(
+                                "{} / {} ({}/{}){speed_str}",
+                                format_bytes(t.bytes_transferred),
+                                format_bytes(t.total_bytes),
+                                t.entries_completed,
+                                t.total_entries
+                            )));
+                            meta.set_xalign(0.0);
+                            meta.add_css_class("caption");
+                            meta.add_css_class("dim-label");
+                            card.append(&meta);
+
+                            if let Some(err) = t.error_message {
+                                let err_lbl = gtk4::Label::new(Some(&err));
+                                err_lbl.set_xalign(0.0);
+                                err_lbl.set_wrap(true);
+                                err_lbl.add_css_class("error");
+                                card.append(&err_lbl);
+                            }
+                            transfers_list.append(&card);
+                        }
+
+                        // 2. Incoming Guest Transfer Offers (6-digit SAS Approval)
+                        while let Some(child) = guest_list.first_child() {
+                            guest_list.remove(&child);
+                        }
+                        guest_frame.set_visible(!guest_offers.is_empty());
+                        for offer in guest_offers {
+                            let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+                            card.set_margin_top(6);
+                            card.set_margin_bottom(6);
+                            card.set_margin_start(10);
+                            card.set_margin_end(10);
+                            card.add_css_class("card");
+
+                            let title_lbl = gtk4::Label::new(Some(&format!(
+                                "{} · SAS {}",
+                                offer.peer_name, offer.sas_code
+                            )));
+                            title_lbl.set_xalign(0.0);
+                            title_lbl.add_css_class("heading");
+
+                            let files_lbl = gtk4::Label::new(Some(&format!(
+                                "{} items ({}) — {}",
+                                offer.total_entries,
+                                format_bytes(offer.total_bytes),
+                                offer.top_level_names.join(", ")
+                            )));
+                            files_lbl.set_xalign(0.0);
+                            files_lbl.set_wrap(true);
+                            files_lbl.add_css_class("caption");
+
+                            let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                            let accept_btn = gtk4::Button::with_label(tr(locale, "Accept", "接受"));
+                            accept_btn.add_css_class("suggested-action");
+                            let decline_btn =
+                                gtk4::Button::with_label(tr(locale, "Decline", "拒绝"));
+
+                            let oid_acc = offer.offer_id.clone();
+                            let ep_acc = ep_cb.clone();
+                            let tx_acc = tx_cb.clone();
+                            accept_btn.connect_clicked(move |_| {
+                                let ep_c = ep_acc.clone();
+                                let tx_c = tx_acc.clone();
+                                let oid_c = oid_acc.clone();
+                                std::thread::spawn(move || {
+                                    if let Ok(rt) = tokio::runtime::Runtime::new() {
+                                        let _ = rt.block_on(async {
+                                            if let Ok(mut cli) =
+                                                IpcClient::connect(&ep_c, "nearlane-linux-gtk")
+                                                    .await
+                                            {
+                                                let _ = cli
+                                                    .call(&IpcRequest::GuestRespond {
+                                                        offer_id: oid_c,
+                                                        accept: true,
+                                                        block_peer: false,
+                                                    })
+                                                    .await;
+                                            }
+                                        });
+                                    }
+                                    let _ = tx_c.send(UiUpdate::Banner(
+                                        tr(
+                                            locale,
+                                            "Accepted incoming transfer — saving to ~/Downloads/Nearlane.",
+                                            "已接受传入传输，正在保存至 ~/Downloads/Nearlane。",
+                                        )
+                                        .to_string(),
+                                    ));
+                                    trigger_refresh(ep_c, tx_c);
+                                });
+                            });
+
+                            let oid_dec = offer.offer_id.clone();
+                            let ep_dec = ep_cb.clone();
+                            let tx_dec = tx_cb.clone();
+                            decline_btn.connect_clicked(move |_| {
+                                let ep_c = ep_dec.clone();
+                                let tx_c = tx_dec.clone();
+                                let oid_c = oid_dec.clone();
+                                std::thread::spawn(move || {
+                                    if let Ok(rt) = tokio::runtime::Runtime::new() {
+                                        let _ = rt.block_on(async {
+                                            if let Ok(mut cli) =
+                                                IpcClient::connect(&ep_c, "nearlane-linux-gtk")
+                                                    .await
+                                            {
+                                                let _ = cli
+                                                    .call(&IpcRequest::GuestRespond {
+                                                        offer_id: oid_c,
+                                                        accept: false,
+                                                        block_peer: false,
+                                                    })
+                                                    .await;
+                                            }
+                                        });
+                                    }
+                                    trigger_refresh(ep_c, tx_c);
+                                });
+                            });
+
+                            btn_row.append(&accept_btn);
+                            btn_row.append(&decline_btn);
+                            card.append(&title_lbl);
+                            card.append(&files_lbl);
+                            card.append(&btn_row);
+                            guest_list.append(&card);
+                        }
+
+                        // 3. Received Text Inbox
                         while let Some(child) = inbox_list.first_child() {
                             inbox_list.remove(&child);
                         }
@@ -864,7 +1466,8 @@ fn build_ui(app: &adw::Application) {
                             } else {
                                 tr(locale, "Text", "文本")
                             };
-                            let who = gtk4::Label::new(Some(&format!("{} · [{}]", item.peer_name, tag)));
+                            let who =
+                                gtk4::Label::new(Some(&format!("{} · [{}]", item.peer_name, tag)));
                             who.set_xalign(0.0);
                             who.set_hexpand(true);
                             who.add_css_class("heading");
@@ -898,7 +1501,8 @@ fn build_ui(app: &adw::Application) {
                                     if let Ok(rt) = tokio::runtime::Runtime::new() {
                                         let _ = rt.block_on(async {
                                             if let Ok(mut cli) =
-                                                IpcClient::connect(&ep_c, "nearlane-linux-gtk").await
+                                                IpcClient::connect(&ep_c, "nearlane-linux-gtk")
+                                                    .await
                                             {
                                                 let _ = cli
                                                     .call(&IpcRequest::DismissText {
@@ -926,7 +1530,7 @@ fn build_ui(app: &adw::Application) {
                             inbox_list.append(&card);
                         }
 
-                        // Update Peers List
+                        // 4. Peers List
                         *peers_state.borrow_mut() = peers.clone();
                         while let Some(child) = peers_list.first_child() {
                             peers_list.remove(&child);
@@ -1021,17 +1625,6 @@ fn build_ui(app: &adw::Application) {
                     }
                 }
             }
-            gtk4::glib::ControlFlow::Continue
-        });
-    }
-
-    // Periodic 3-second peer + received-text refresh
-    {
-        let ep_tick = ep.clone();
-        let tx_tick = tx.clone();
-        trigger_refresh(ep_tick.clone(), tx_tick.clone());
-        gtk4::glib::timeout_add_local(Duration::from_secs(3), move || {
-            trigger_refresh(ep_tick.clone(), tx_tick.clone());
             gtk4::glib::ControlFlow::Continue
         });
     }

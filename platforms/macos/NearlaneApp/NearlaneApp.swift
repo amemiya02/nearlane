@@ -290,7 +290,7 @@ final class NearlaneViewModel: ObservableObject {
     @Published var updateReleaseURL: URL = URL(string: "https://github.com/amemiya02/nearlane/releases/latest")!
 
     var currentAppVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? status?.version ?? "0.1.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? status?.version ?? "0.1.1"
     }
 
     private let ipc = NearlaneIPCClient.shared
@@ -1329,6 +1329,9 @@ struct DevicesView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 localDeviceCard
+                if !model.guestOffers.isEmpty {
+                    inlineGuestOffersCard
+                }
                 if !model.recentTexts.isEmpty {
                     receivedTextsCard
                 }
@@ -1341,6 +1344,69 @@ struct DevicesView: View {
         .sheet(isPresented: $showTextComposer) {
             TextComposerSheet(model: model, isPresented: $showTextComposer)
         }
+    }
+
+    private var inlineGuestOffersCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(tr("Incoming Guest Transfer", "待确认的传入传输"), systemImage: "person.wave.2.fill")
+                    .font(.headline)
+                    .foregroundStyle(Color.nearlaneVermilion)
+                Spacer()
+                Text(tr("\(model.guestOffers.count) pending", "\(model.guestOffers.count) 项待确认"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            ForEach(model.guestOffers) { offer in
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        Text(offer.peer_name)
+                            .font(.subheadline.weight(.semibold))
+                        Text("SAS \(offer.sas_code)")
+                            .font(.caption.monospaced().bold())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.nearlaneVermilion.opacity(0.16), in: Capsule())
+                            .foregroundStyle(Color.nearlaneVermilion)
+                        Spacer()
+                        Button(tr("Accept", "接受")) {
+                            model.respondGuest(offerID: offer.offer_id, accept: true, block: false)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        Button(tr("Decline", "拒绝")) {
+                            model.respondGuest(offerID: offer.offer_id, accept: false, block: false)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    Text("\(offer.total_entries) \(tr("item(s)", "项")) (\(formatBinaryBytes(offer.total_bytes))) · \(offer.top_level_names.map(sanitizeDisplayFilename).joined(separator: ", "))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+
+                    if offer.has_executable {
+                        Label(
+                            tr("Contains executable file — verify sender before accepting.", "包含可执行文件，请核对发送方后接收。"),
+                            systemImage: "exclamationmark.triangle.fill"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    }
+                }
+                .padding(12)
+                .background(.background, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.nearlaneVermilion.opacity(0.35), lineWidth: 1.2))
+            }
+        }
+        .padding(16)
+        .background(Color.nearlaneVermilion.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.nearlaneVermilion.opacity(0.28), lineWidth: 1)
+        )
     }
 
     private var receivedTextsCard: some View {
