@@ -178,12 +178,13 @@ pub unsafe extern "C" fn nearlane_mobile_start(
     let cfg = EngineConfig {
         data_dir: PathBuf::from(dir_str),
         bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        listen_port: Some(0),
+        // Try default UDP 53318 first (auto-falls back to ephemeral if busy)
+        listen_port: None,
         device_name: name,
         enable_mdns,
         // §5.3: Mobile does NOT keep idle connections alive
         enable_keepalive: false,
-        space_reserve_bytes: nearlane_storage::DEFAULT_SPACE_RESERVE_BYTES,
+        space_reserve_bytes: 32 * 1024 * 1024,
     };
 
     match runtime.block_on(NearlaneEngine::start(cfg)) {
@@ -321,6 +322,321 @@ fn to_cstring(s: String) -> *mut c_char {
     CString::new(s)
         .map(|c| c.into_raw())
         .unwrap_or(std::ptr::null_mut())
+}
+
+// ---------------------------------------------------------------------------
+// Android JNI Bindings for `app.nearlane.android.NearlaneFfiBridge`
+// Compiled on all targets so desktop CI type-checks every JNI entry point.
+// ---------------------------------------------------------------------------
+pub mod android_jni {
+    use super::*;
+    use jni::JNIEnv;
+    use jni::objects::{JClass, JString};
+    use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jlong, jstring};
+    use nearlane_discovery::VisibilityMode;
+
+    fn jstr_opt(env: &mut JNIEnv, s: &JString) -> Option<String> {
+        if s.is_null() {
+            return None;
+        }
+        env.get_string(s).ok().map(Into::into)
+    }
+
+    fn return_jstr(env: &JNIEnv, val: &str) -> jstring {
+        env.new_string(val)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_nearlane_android_NearlaneFfiBridge_nativeStart(
+        mut env: JNIEnv,
+        _class: JClass,
+        data_dir: JString,
+        receive_dir: JString,
+        device_name: JString,
+        enable_mdns: jboolean,
+    ) -> jlong {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Some(data_path) = jstr_opt(&mut env, &data_dir) else {
+                return 0;
+            };
+            let recv_path = jstr_opt(&mut env, &receive_dir).filter(|s| !s.is_empty());
+            let name = jstr_opt(&mut env, &device_name).filter(|s| !s.is_empty());
+
+            let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            else {
+                return 0;
+            };
+
+            let cfg = EngineConfig {
+                data_dir: PathBuf::from(&data_path),
+                bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                listen_port: None,
+                device_name: name,
+                enable_mdns: enable_mdns != 0,
+                enable_keepalive: false,
+                space_reserve_bytes: 32 * 1024 * 1024,
+            };
+
+            match runtime.block_on(NearlaneEngine::start(cfg)) {
+                Ok(engine) => {
+                    let target_recv = recv_path
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from(&data_path).join("received"));
+                    let _ = engine.set_default_receive_dir(target_recv);
+                    Box::into_raw(Box::new(MobileNodeHandle { runtime, engine })) as jlong
+                }
+                Err(_) => 0,
+            }
+        }));
+        res.unwrap_or(0)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_nearlane_android_NearlaneFfiBridge_nativeStop(
+        _env: JNIEnv,
+        _class: JClass,
+        handle: jlong,
+    ) {
+        if handle != 0 {
+            let _ = std::panic::catch_unwind(|| unsafe {
+                nearlane_mobile_stop(handle as *mut MobileNodeHandle);
+            });
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_nearlane_android_NearlaneFfiBridge_nativeStatusJson(
+        env: JNIEnv,
+        _class: JClass,
+        handle: jlong,
+    ) -> jstring {
+        if handle == 0 {
+            return return_jstr(&env, r#"{"running":false}"#);
+        }
+        let json = std::panic::catch_unwind(|| {
+            let node = unsafe { &*(handle as *const MobileNodeHandle) };
+            let settings = node.engine.settings.read().clone();
+            let doctor = node.engine.link_doctor_report();
+            let receive_dir = node.engine.policy.read().default_root.to_string_lossy().into_owned();
+            let history = node.engine.store.list_history(20).unwrap_or_default();
+            serde_json::json!({
+                "running": true,
+                "version": env!("CARGO_PKG_VERSION"),
+                "device_name": settings.device_name,
+                "device_id": node.engine.device_id().to_hex(),
+                "spki_hash": node.engine.spki_hash().to_hex(),
+                "listen_port": node.engine.listen_addr.port(),
+                "visibility": settings.visibility,
+                "receive_dir": receive_dir,
+                "fleet_count": node.engine.fleet_members().len(),
+                "fleet_members": node.engine.fleet_members(),
+                "peers": node.engine.discovered_peers(),
+                "pending_guest_offers": node.engine.pending_guest_offers(),
+                "interfaces": doctor.interfaces,
+                "history": history,
+            })
+            .to_string()
+        })
+        .unwrap_or_else(|_| r#"{"running":false}"#.to_string());
+        return_jstr(&env, &json)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_nearlane_android_NearlaneFfiBridge_nativeSetVisibility(
+        mut env: JNIEnv,
+        _class: JClass,
+        handle: jlong,
+        mode: JString,
+    ) -> jboolean {
+        if handle == 0 {
+            return JNI_FALSE;
+        }
+        let Some(mode_str) = jstr_opt(&mut env, &mode) else {
+            return JNI_FALSE;
+        };
+        let parsed = match mode_str.as_str() {
+            "Everyone" => VisibilityMode::Everyone,
+            "FleetOnly" => VisibilityMode::FleetOnly,
+            "Stealth" => VisibilityMode::Stealth,
+            _ => return JNI_FALSE,
+        };
+        let ok = std::panic::catch_unwind(|| {
+            let node = unsafe { &*(handle as *const MobileNodeHandle) };
+            node.engine.set_visibility(parsed).is_ok()
+        })
+        .unwrap_or(false);
+        if ok { JNI_TRUE } else { JNI_FALSE }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_nearlane_android_NearlaneFfiBridge_nativePairOpen(
+        env: JNIEnv,
+        _class: JClass,
+        handle: jlong,
+    ) -> jstring {
+        if handle == 0 {
+            return return_jstr(&env, "");
+        }
+        let uri = std::panic::catch_unwind(|| {
+            let node = unsafe { &*(handle as *const MobileNodeHandle) };
+            node.engine.open_pairing_window().encode_uri()
+        })
+        .unwrap_or_default();
+        return_jstr(&env, &uri)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_nearlane_android_NearlaneFfiBridge_nativePairJoin(
+        mut env: JNIEnv,
+        _class: JClass,
+        handle: jlong,
+        qr_uri: JString,
+        override_addr: JString,
+    ) -> jstring {
+        if handle == 0 {
+            return return_jstr(&env, r#"{"ok":false,"error":"engine not running"}"#);
+        }
+        let Some(uri) = jstr_opt(&mut env, &qr_uri) else {
+            return return_jstr(&env, r#"{"ok":false,"error":"empty uri"}"#);
+        };
+        let ov = jstr_opt(&mut env, &override_addr)
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| s.trim().parse::<SocketAddr>().ok());
+        let out = std::panic::catch_unwind(|| {
+            let node = unsafe { &*(handle as *const MobileNodeHandle) };
+            match node.runtime.block_on(node.engine.pair_via_qr(&uri, ov)) {
+                Ok(m) => serde_json::json!({
+                    "ok": true,
+                    "device_name": m.device_name,
+                    "spki_hash": m.spki_hash.to_hex(),
+                })
+                .to_string(),
+                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+            }
+        })
+        .unwrap_or_else(|_| r#"{"ok":false,"error":"panic"}"#.to_string());
+        return_jstr(&env, &out)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_nearlane_android_NearlaneFfiBridge_nativeGuestRespond(
+        mut env: JNIEnv,
+        _class: JClass,
+        handle: jlong,
+        offer_id: JString,
+        accept: jboolean,
+        block_peer: jboolean,
+    ) -> jboolean {
+        if handle == 0 {
+            return JNI_FALSE;
+        }
+        let Some(oid) = jstr_opt(&mut env, &offer_id) else {
+            return JNI_FALSE;
+        };
+        let ok = std::panic::catch_unwind(|| {
+            let node = unsafe { &*(handle as *const MobileNodeHandle) };
+            node.engine
+                .respond_guest_offer(&oid, accept != 0, block_peer != 0)
+                .is_ok()
+        })
+        .unwrap_or(false);
+        if ok { JNI_TRUE } else { JNI_FALSE }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_nearlane_android_NearlaneFfiBridge_nativeSendFiles(
+        mut env: JNIEnv,
+        _class: JClass,
+        handle: jlong,
+        target_addr: JString,
+        fleet_spki_hex: JString,
+        paths_json: JString,
+    ) -> jstring {
+        if handle == 0 {
+            return return_jstr(&env, r#"{"ok":false,"error":"engine not running"}"#);
+        }
+        let Some(addr_s) = jstr_opt(&mut env, &target_addr) else {
+            return return_jstr(&env, r#"{"ok":false,"error":"missing target_addr"}"#);
+        };
+        let Ok(addr) = addr_s.trim().parse::<SocketAddr>() else {
+            return return_jstr(&env, r#"{"ok":false,"error":"invalid target address"}"#);
+        };
+        let pin = jstr_opt(&mut env, &fleet_spki_hex)
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| SpkiHash::from_hex(s.trim()).ok());
+        let Some(paths_s) = jstr_opt(&mut env, &paths_json) else {
+            return return_jstr(&env, r#"{"ok":false,"error":"missing paths"}"#);
+        };
+        let Ok(paths) = serde_json::from_str::<Vec<String>>(&paths_s) else {
+            return return_jstr(&env, r#"{"ok":false,"error":"invalid paths json"}"#);
+        };
+        let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        let out = std::panic::catch_unwind(|| {
+            let node = unsafe { &*(handle as *const MobileNodeHandle) };
+            match node
+                .runtime
+                .block_on(node.engine.send_files(addr, pin, path_bufs, false))
+            {
+                Ok(r) => serde_json::json!({
+                    "ok": true,
+                    "committed": r.ack.committed_entries,
+                    "rejected": r.ack.rejected_total,
+                    "bytes_sent": r.bytes_sent,
+                })
+                .to_string(),
+                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+            }
+        })
+        .unwrap_or_else(|_| r#"{"ok":false,"error":"panic"}"#.to_string());
+        return_jstr(&env, &out)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_nearlane_android_NearlaneFfiBridge_nativeSendText(
+        mut env: JNIEnv,
+        _class: JClass,
+        handle: jlong,
+        target_addr: JString,
+        fleet_spki_hex: JString,
+        text: JString,
+    ) -> jstring {
+        if handle == 0 {
+            return return_jstr(&env, r#"{"ok":false,"error":"engine not running"}"#);
+        }
+        let Some(addr_s) = jstr_opt(&mut env, &target_addr) else {
+            return return_jstr(&env, r#"{"ok":false,"error":"missing target_addr"}"#);
+        };
+        let Ok(addr) = addr_s.trim().parse::<SocketAddr>() else {
+            return return_jstr(&env, r#"{"ok":false,"error":"invalid target address"}"#);
+        };
+        let pin = jstr_opt(&mut env, &fleet_spki_hex)
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| SpkiHash::from_hex(s.trim()).ok());
+        let Some(body) = jstr_opt(&mut env, &text) else {
+            return return_jstr(&env, r#"{"ok":false,"error":"empty text"}"#);
+        };
+        let out = std::panic::catch_unwind(|| {
+            let node = unsafe { &*(handle as *const MobileNodeHandle) };
+            match node
+                .runtime
+                .block_on(node.engine.send_text(addr, pin, body, false))
+            {
+                Ok(r) => serde_json::json!({
+                    "ok": true,
+                    "bytes_sent": r.bytes_sent,
+                })
+                .to_string(),
+                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+            }
+        })
+        .unwrap_or_else(|_| r#"{"ok":false,"error":"panic"}"#.to_string());
+        return_jstr(&env, &out)
+    }
 }
 
 #[cfg(test)]

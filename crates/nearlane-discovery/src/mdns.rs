@@ -378,6 +378,63 @@ pub fn parse_mdns_response(
     }))
 }
 
+/// Return true if `pkt` is an mDNS standard query (QR=0) asking for `_nearlane._udp.local`.
+fn is_nearlane_mdns_query(pkt: &[u8]) -> bool {
+    if pkt.len() < 12 {
+        return false;
+    }
+    let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
+    if (flags & 0x8000) != 0 {
+        return false;
+    }
+    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+    let mut off = 12;
+    for _ in 0..qdcount.min(8) {
+        let Ok((qname, next)) = read_dns_name(pkt, off) else {
+            return false;
+        };
+        if next + 4 > pkt.len() {
+            return false;
+        }
+        let low = qname.to_ascii_lowercase();
+        if low == SERVICE_FULL_NAME || low.ends_with(SERVICE_FULL_NAME) || low == "_services._dns-sd._udp.local" {
+            return true;
+        }
+        off = next + 4;
+    }
+    false
+}
+
+/// Send an mDNS datagram out every eligible local IPv4 interface so active VPN/utun default
+/// routes never swallow LAN multicast packets.
+fn send_multicast_all_ifaces(pkt: &[u8], fallback_sock: &UdpSocket, allow_vpn: bool, allow_vm: bool) {
+    let mcast_dest = SocketAddr::V4(SocketAddrV4::new(MDNS_V4_ADDR, MDNS_PORT));
+    let ifaces = crate::eligible_interfaces(crate::InterfaceFilter {
+        allow_vpn,
+        allow_vm,
+        include_loopback: false,
+    });
+    let mut sent_any = false;
+    for iface in &ifaces {
+        if let IpAddr::V4(v4) = iface.ip {
+            if let Ok(s) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) {
+                let _ = s.set_reuse_address(true);
+                let _ = s.set_multicast_ttl_v4(255);
+                let _ = s.set_multicast_loop_v4(true);
+                if s.set_multicast_if_v4(&v4).is_ok() {
+                    let _ = s.bind(&SocketAddrV4::new(v4, 0).into());
+                    if s.send_to(pkt, &mcast_dest.into()).is_ok() {
+                        sent_any = true;
+                    }
+                }
+            }
+        }
+    }
+    if !sent_any {
+        let _ = fallback_sock.try_send_to(pkt, mcast_dest);
+    }
+}
+
 /// Live mDNS service handle that runs in the background and maintains a peer table.
 pub struct MdnsService {
     peers: Arc<RwLock<HashMap<String, DiscoveredPeer>>>,
@@ -400,8 +457,24 @@ impl MdnsService {
         }
         socket.set_nonblocking(true)?;
         socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MDNS_PORT).into())?;
-        // Join local multicast group only (zero public egress)
-        let _ = socket.join_multicast_v4(&MDNS_V4_ADDR, &Ipv4Addr::UNSPECIFIED);
+        // Join local multicast group on every eligible IPv4 interface + default (zero public egress)
+        let init_cfg = config.read().clone();
+        let mut joined_any = false;
+        for iface in crate::eligible_interfaces(crate::InterfaceFilter {
+            allow_vpn: init_cfg.allow_vpn,
+            allow_vm: init_cfg.allow_vm,
+            include_loopback: false,
+        }) {
+            if let IpAddr::V4(v4) = iface.ip {
+                if socket.join_multicast_v4(&MDNS_V4_ADDR, &v4).is_ok() {
+                    joined_any = true;
+                }
+            }
+        }
+        if !joined_any {
+            let _ = socket.join_multicast_v4(&MDNS_V4_ADDR, &Ipv4Addr::UNSPECIFIED);
+        }
+        let _ = socket.set_multicast_ttl_v4(255);
         let _ = socket.set_multicast_loop_v4(true);
 
         let std_sock: std::net::UdpSocket = socket.into();
@@ -416,11 +489,38 @@ impl MdnsService {
         let self_instance_fqdn = format!("{instance_label}.{SERVICE_FULL_NAME}");
 
         tokio::spawn(async move {
-            let mcast_dest = SocketAddr::V4(SocketAddrV4::new(MDNS_V4_ADDR, MDNS_PORT));
             let query = encode_mdns_query();
-            let _ = udp_bg.send_to(&query, mcast_dest).await;
 
-            let mut announce_interval = tokio::time::interval(Duration::from_secs(15));
+            let build_and_send_announce = |udp_ref: &UdpSocket| {
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let cfg = config.read().clone();
+                let txt_opt = {
+                    let r = roster.read();
+                    build_txt_records(&cfg, &r, &guest_mgr, now_secs)
+                };
+                if let Some(txt) = txt_opt {
+                    let ips: Vec<IpAddr> = crate::eligible_interfaces(crate::InterfaceFilter {
+                        allow_vpn: cfg.allow_vpn,
+                        allow_vm: cfg.allow_vm,
+                        include_loopback: false,
+                    })
+                    .into_iter()
+                    .map(|i| i.ip)
+                    .collect();
+                    let pkt = encode_mdns_announcement(&instance_label, cfg.quic_port, &txt, &ips, 120);
+                    send_multicast_all_ifaces(&pkt, udp_ref, cfg.allow_vpn, cfg.allow_vm);
+                }
+                send_multicast_all_ifaces(&query, udp_ref, cfg.allow_vpn, cfg.allow_vm);
+            };
+
+            // Fast startup burst so macOS/Android/iOS see each other within 1 second
+            build_and_send_announce(&udp_bg);
+
+            let mut announce_interval = tokio::time::interval(Duration::from_secs(5));
+            announce_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut buf = vec![0u8; 4096];
 
             loop {
@@ -435,26 +535,7 @@ impl MdnsService {
                             .duration_since(UNIX_EPOCH)
                             .unwrap_or_default()
                             .as_secs();
-                        let cfg = config.read().clone();
-                        let txt_opt = {
-                            let r = roster.read();
-                            build_txt_records(&cfg, &r, &guest_mgr, now_secs)
-                        };
-                        if let Some(txt) = txt_opt {
-                            let ips: Vec<IpAddr> = crate::eligible_interfaces(crate::InterfaceFilter {
-                                allow_vpn: cfg.allow_vpn,
-                                allow_vm: cfg.allow_vm,
-                                include_loopback: false,
-                            })
-                            .into_iter()
-                            .map(|i| i.ip)
-                            .collect();
-                            let pkt = encode_mdns_announcement(&instance_label, cfg.quic_port, &txt, &ips, 120);
-                            if let Err(e) = udp_bg.send_to(&pkt, mcast_dest).await {
-                                trace!("mDNS announce send skipped: {e}");
-                            }
-                        }
-                        let _ = udp_bg.send_to(&query, mcast_dest).await;
+                        build_and_send_announce(&udp_bg);
 
                         // Evict stale peers (> 90s unseen)
                         let cutoff = ((now_secs as i64) - 90) * 1000;
@@ -463,6 +544,32 @@ impl MdnsService {
                     recv = udp_bg.recv_from(&mut buf) => {
                         match recv {
                             Ok((n, src)) => {
+                                if is_nearlane_mdns_query(&buf[..n]) {
+                                    // Immediately reply to incoming PTR discovery queries
+                                    let now_secs = SystemTime::now()
+                                        .duration_since(UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_secs();
+                                    let cfg = config.read().clone();
+                                    let txt_opt = {
+                                        let r = roster.read();
+                                        build_txt_records(&cfg, &r, &guest_mgr, now_secs)
+                                    };
+                                    if let Some(txt) = txt_opt {
+                                        let ips: Vec<IpAddr> = crate::eligible_interfaces(crate::InterfaceFilter {
+                                            allow_vpn: cfg.allow_vpn,
+                                            allow_vm: cfg.allow_vm,
+                                            include_loopback: false,
+                                        })
+                                        .into_iter()
+                                        .map(|i| i.ip)
+                                        .collect();
+                                        let pkt = encode_mdns_announcement(&instance_label, cfg.quic_port, &txt, &ips, 120);
+                                        send_multicast_all_ifaces(&pkt, &udp_bg, cfg.allow_vpn, cfg.allow_vm);
+                                    }
+                                    continue;
+                                }
+
                                 let now_secs = SystemTime::now()
                                     .duration_since(UNIX_EPOCH)
                                     .unwrap_or_default()

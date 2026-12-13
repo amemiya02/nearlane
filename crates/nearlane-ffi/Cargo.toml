@@ -9,6 +9,7 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 
 [dependencies]
 hex.workspace = true
+jni = "0.21"
 nearlane-core.workspace = true
 nearlane-discovery.workspace = true
 nearlane-identity.workspace = true

@@ -486,6 +486,18 @@ impl NearlaneEngine {
         Ok(())
     }
 
+    /// Override and persist the default receive directory (essential on Android/iOS sandboxes).
+    pub fn set_default_receive_dir(&self, dir: PathBuf) -> Result<(), CoreError> {
+        std::fs::create_dir_all(&dir)?;
+        let mut pol = self.policy.write();
+        pol.default_root = dir.clone();
+        if let Some(entry) = pol.delivery_roots.iter_mut().find(|d| d.id == "default") {
+            entry.path = dir;
+        }
+        self.store.save_policy(&pol)?;
+        Ok(())
+    }
+
     pub fn discovered_peers(&self) -> Vec<DiscoveredPeer> {
         self.mdns
             .as_ref()
