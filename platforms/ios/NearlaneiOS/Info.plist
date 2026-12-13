@@ -24,6 +24,8 @@
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Nearlane discovers nearby devices and transfers files directly over your local Wi-Fi or wired network without using the internet.</string>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>Nearlane lets you select photos and videos from your library to transfer directly over your local network.</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_nearlane._udp</string>

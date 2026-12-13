@@ -214,6 +214,54 @@ enum BannerKind {
     case info, success, error
 }
 
+enum StagedSendPayload: Equatable {
+    case file(URL, isTemporary: Bool)
+    case folder(URL)
+    case text(String, isClipboard: Bool)
+}
+
+struct StagedSendItem: Identifiable, Equatable {
+    let id = UUID()
+    let payload: StagedSendPayload
+
+    var title: String {
+        switch payload {
+        case .file(let url, _):
+            return sanitizeDisplayFilename(url.lastPathComponent)
+        case .folder(let url):
+            return sanitizeDisplayFilename(url.lastPathComponent)
+        case .text(let body, let isClip):
+            let singleLine = body
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let preview = singleLine.count > 44 ? String(singleLine.prefix(44)) + "…" : singleLine
+            return isClip ? tr("Clipboard: \(preview)", "剪贴板：\(preview)") : preview
+        }
+    }
+
+    var badge: String {
+        switch payload {
+        case .file(_, let isTemp):
+            return isTemp ? tr("Clip Image", "剪贴板图片") : tr("File", "文件")
+        case .folder:
+            return tr("Folder", "文件夹")
+        case .text(_, let isClip):
+            return isClip ? tr("Clipboard", "剪贴板") : tr("Text", "文本")
+        }
+    }
+
+    var iconName: String {
+        switch payload {
+        case .file(_, let isTemp):
+            return isTemp ? "photo" : "doc.fill"
+        case .folder:
+            return "folder.fill"
+        case .text(_, let isClip):
+            return isClip ? "clipboard.fill" : "text.alignleft"
+        }
+    }
+}
+
 @MainActor
 final class NearlaneViewModel: ObservableObject {
     @Published var status: DaemonStatusDTO?
@@ -221,6 +269,8 @@ final class NearlaneViewModel: ObservableObject {
     @Published var fleet: [FleetMemberDTO] = []
     @Published var guestOffers: [PendingGuestOfferDTO] = []
     @Published var history: [HistoryRecordDTO] = []
+    @Published var recentTexts: [ReceivedTextDTO] = []
+    @Published var stagedItems: [StagedSendItem] = []
     @Published var doctor: LinkDoctorDTO?
     @Published var pairing: PairingStartedDTO?
     @Published var joinQRInput: String = ""
@@ -430,6 +480,7 @@ final class NearlaneViewModel: ObservableObject {
             let fleet = (try? ipc.call(method: "FleetList", as: [FleetMemberDTO].self)) ?? []
             let offers = (try? ipc.call(method: "GuestList", as: [PendingGuestOfferDTO].self)) ?? []
             let hist = (try? ipc.call(method: "History", params: ["limit": 50], as: [HistoryRecordDTO].self)) ?? []
+            let texts = (try? ipc.call(method: "RecentTexts", as: [ReceivedTextDTO].self)) ?? []
             let doc = try? ipc.call(method: "LinkDoctor", as: LinkDoctorDTO.self)
             await MainActor.run {
                 self.status = status
@@ -437,6 +488,7 @@ final class NearlaneViewModel: ObservableObject {
                 self.fleet = fleet
                 self.guestOffers = offers
                 self.history = hist
+                self.recentTexts = texts
                 self.doctor = doc
                 if self.bannerKind == .error && (self.bannerMessage?.contains("nearlaned") == true || self.bannerMessage?.contains("引擎") == true) {
                     self.bannerMessage = nil
@@ -628,6 +680,222 @@ final class NearlaneViewModel: ObservableObject {
         panel.prompt = tr("Send", "发送")
         if panel.runModal() == .OK, !panel.urls.isEmpty {
             sendFiles(to: address, fleetSPKI: fleetSPKI, urls: panel.urls)
+        }
+    }
+
+    func stageFilesFromPanel() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.prompt = tr("Add Files", "添加到待发送")
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            stageURLs(panel.urls)
+        }
+    }
+
+    func stageFoldersFromPanel() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.prompt = tr("Add Folders", "添加到待发送")
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            stageURLs(panel.urls)
+        }
+    }
+
+    func stageURLs(_ urls: [URL]) {
+        var added = 0
+        for url in urls {
+            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            let payload: StagedSendPayload = isDir ? .folder(url) : .file(url, isTemporary: false)
+            if !stagedItems.contains(where: { $0.payload == payload }) {
+                stagedItems.append(StagedSendItem(payload: payload))
+                added += 1
+            }
+        }
+        if added > 0 {
+            setBanner(
+                tr("Added \(added) item(s) to send queue.", "已添加 \(added) 项到待发送队列，请点选下方设备发送。"),
+                kind: .info
+            )
+        }
+    }
+
+    func stageText(_ text: String, isClipboard: Bool) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        stagedItems.append(StagedSendItem(payload: .text(trimmed, isClipboard: isClipboard)))
+        setBanner(
+            isClipboard
+                ? tr("Clipboard text added to send queue.", "已读取剪贴板文本并加入待发送队列。")
+                : tr("Text added to send queue.", "文本已加入待发送队列。"),
+            kind: .info
+        )
+    }
+
+    /// Smart macOS clipboard reader: supports copied files/folders, screenshots/images, and text/URLs.
+    func stageFromClipboard() {
+        let pb = NSPasteboard.general
+
+        // 1. Copied Finder files/folders
+        if let fileURLs = pb.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL], !fileURLs.isEmpty {
+            stageURLs(fileURLs)
+            return
+        }
+
+        // 2. Copied image / screenshot
+        if let img = NSImage(pasteboard: pb),
+           let tiff = img.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let pngData = rep.representation(using: .png, properties: [:]) {
+            let ts = Int(Date().timeIntervalSince1970)
+            let tmpURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("nearlane-clipboard-\(ts)-\(UUID().uuidString.prefix(4)).png")
+            do {
+                try pngData.write(to: tmpURL, options: .atomic)
+                stagedItems.append(StagedSendItem(payload: .file(tmpURL, isTemporary: true)))
+                setBanner(
+                    tr("Clipboard image staged as PNG.", "已读取剪贴板图片并加入待发送队列。"),
+                    kind: .info
+                )
+                return
+            } catch {
+                setBanner(error.localizedDescription, kind: .error)
+                return
+            }
+        }
+
+        // 3. Copied text / URL
+        if let str = pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty {
+            stageText(str, isClipboard: true)
+            return
+        }
+
+        setBanner(tr("Clipboard is empty.", "当前剪贴板为空（支持文本、截图或拷贝的文件）。"), kind: .info)
+    }
+
+    func removeStagedItem(_ item: StagedSendItem) {
+        if case .file(let url, let isTemp) = item.payload, isTemp {
+            try? FileManager.default.removeItem(at: url)
+        }
+        stagedItems.removeAll { $0.id == item.id }
+    }
+
+    func clearStagedItems() {
+        for item in stagedItems {
+            if case .file(let url, let isTemp) = item.payload, isTemp {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+        stagedItems.removeAll()
+    }
+
+    func sendStagedItems(to address: String, fleetSPKI: String?) {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            setBanner(tr("Select or enter a target IP:Port first.", "请先选择目标设备或输入对方 IP:端口。"), kind: .error)
+            return
+        }
+        let snapshot = stagedItems
+        guard !snapshot.isEmpty else { return }
+
+        var filePaths: [String] = []
+        var tempURLs: [URL] = []
+        var textPayloads: [(String, Bool)] = []
+        for item in snapshot {
+            switch item.payload {
+            case .file(let url, let isTemp):
+                filePaths.append(url.path)
+                if isTemp { tempURLs.append(url) }
+            case .folder(let url):
+                filePaths.append(url.path)
+            case .text(let body, let isClip):
+                textPayloads.append((body, isClip))
+            }
+        }
+
+        let ipc = self.ipc
+        isSending = true
+        setBanner(
+            tr("Sending \(snapshot.count) staged item(s) to \(trimmed)…", "正在向 \(trimmed) 发送 \(snapshot.count) 个已选项目…"),
+            kind: .info
+        )
+
+        Task.detached {
+            var totalBytes: UInt64 = 0
+            var totalCommitted: UInt64 = 0
+            var firstError: String?
+
+            if !filePaths.isEmpty {
+                var params: [String: Any] = [
+                    "target_addr": trimmed,
+                    "paths": filePaths,
+                    "follow_symlinks": false,
+                ]
+                if let fleetSPKI { params["fleet_spki_hex"] = fleetSPKI }
+                do {
+                    let outcome = try ipc.call(method: "SendFiles", params: params, as: SendOutcomeDTO.self)
+                    totalBytes += outcome.bytes_sent
+                    totalCommitted += outcome.committed_entries
+                } catch {
+                    firstError = error.localizedDescription
+                }
+            }
+
+            if firstError == nil {
+                for (body, isClip) in textPayloads {
+                    var params: [String: Any] = [
+                        "target_addr": trimmed,
+                        "text": body,
+                        "is_clipboard": isClip,
+                    ]
+                    if let fleetSPKI { params["fleet_spki_hex"] = fleetSPKI }
+                    do {
+                        let outcome = try ipc.call(method: "SendText", params: params, as: SendOutcomeDTO.self)
+                        totalBytes += outcome.bytes_sent
+                        totalCommitted += 1
+                    } catch {
+                        firstError = error.localizedDescription
+                        break
+                    }
+                }
+            }
+
+            await MainActor.run {
+                self.isSending = false
+                if let err = firstError {
+                    self.setBanner(err, kind: .error)
+                } else {
+                    for tmp in tempURLs {
+                        try? FileManager.default.removeItem(at: tmp)
+                    }
+                    let sentIDs = Set(snapshot.map(\.id))
+                    self.stagedItems.removeAll { sentIDs.contains($0.id) }
+                    let sizeStr = formatBinaryBytes(totalBytes)
+                    self.setBanner(
+                        tr(
+                            "Sent \(totalCommitted) item(s) (\(sizeStr)) to \(trimmed).",
+                            "已发送 \(totalCommitted) 项（\(sizeStr)）至 \(trimmed)。"
+                        ),
+                        kind: .success
+                    )
+                    self.refreshAll()
+                }
+            }
+        }
+    }
+
+    func dismissText(_ transferIDHex: String) {
+        recentTexts.removeAll { $0.transfer_id_hex == transferIDHex }
+        let ipc = self.ipc
+        Task.detached {
+            try? ipc.callVoid(method: "DismissText", params: ["transfer_id_hex": transferIDHex])
+            await MainActor.run { self.refreshAll() }
         }
     }
 
@@ -866,17 +1134,85 @@ struct MainDashboardView: View {
 struct DevicesView: View {
     @ObservedObject var model: NearlaneViewModel
     @State private var isDropTargeted = false
+    @State private var showTextComposer = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 localDeviceCard
+                if !model.recentTexts.isEmpty {
+                    receivedTextsCard
+                }
                 quickSendCard
                 discoveredPeersSection
                 fleetSection
             }
             .padding(22)
         }
+        .sheet(isPresented: $showTextComposer) {
+            TextComposerSheet(model: model, isPresented: $showTextComposer)
+        }
+    }
+
+    private var receivedTextsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(tr("Received Text & Clipboard", "收到的文本与剪贴板"), systemImage: "tray.and.arrow.down.fill")
+                    .font(.headline)
+                    .foregroundStyle(Color.nearlaneVermilion)
+                Spacer()
+                Text(tr("\(model.recentTexts.count) item(s)", "\(model.recentTexts.count) 条"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            ForEach(model.recentTexts) { item in
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text(item.peer_name)
+                            .font(.subheadline.weight(.semibold))
+                        Text(item.kind == "clipboard" ? tr("Clipboard", "剪贴板") : tr("Text", "文本"))
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.nearlaneVermilion.opacity(0.14), in: Capsule())
+                            .foregroundStyle(Color.nearlaneVermilion)
+                        Spacer()
+                        Button {
+                            model.copyToPasteboard(item.text, label: tr("received text", "收到的文本"))
+                        } label: {
+                            Label(tr("Copy", "复制"), systemImage: "doc.on.doc")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        Button {
+                            model.dismissText(item.transfer_id_hex)
+                        } label: {
+                            Image(systemName: "xmark")
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                    }
+
+                    Text(item.text)
+                        .font(.system(.callout, design: .monospaced))
+                        .textSelection(.enabled)
+                        .lineLimit(5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                }
+                .padding(12)
+                .background(.background, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.nearlaneVermilion.opacity(0.22)))
+            }
+        }
+        .padding(16)
+        .background(Color.nearlaneVermilion.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.nearlaneVermilion.opacity(0.18), lineWidth: 1)
+        )
     }
 
     private var localDeviceCard: some View {
@@ -976,9 +1312,9 @@ struct DevicesView: View {
     }
 
     private var quickSendCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label(tr("Quick Direct Send", "快速直连发送"), systemImage: "paperplane.fill")
+                Label(tr("Select Content to Send", "选择要发送的内容"), systemImage: "paperplane.fill")
                     .font(.headline)
                     .foregroundStyle(Color.nearlaneVermilion)
                 Spacer()
@@ -987,6 +1323,118 @@ struct DevicesView: View {
                 }
             }
 
+            // 4-Category Send Tiles (Files / Folder / Text / Clipboard)
+            LazyVGrid(
+                columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 4),
+                spacing: 12
+            ) {
+                SendCategoryTile(
+                    icon: "doc.fill",
+                    title: tr("Files", "文件"),
+                    subtitle: tr("Multi-select", "多选文件"),
+                    disabled: model.status == nil || model.isSending
+                ) {
+                    model.stageFilesFromPanel()
+                }
+                SendCategoryTile(
+                    icon: "folder.fill",
+                    title: tr("Folder", "文件夹"),
+                    subtitle: tr("Keep tree", "保留目录树"),
+                    disabled: model.status == nil || model.isSending
+                ) {
+                    model.stageFoldersFromPanel()
+                }
+                SendCategoryTile(
+                    icon: "text.alignleft",
+                    title: tr("Text", "文本"),
+                    subtitle: tr("Snippet / URL", "文字或链接"),
+                    disabled: model.status == nil || model.isSending
+                ) {
+                    showTextComposer = true
+                }
+                SendCategoryTile(
+                    icon: "clipboard.fill",
+                    title: tr("Clipboard", "剪贴板"),
+                    subtitle: tr("Text / Image / File", "文本/截图/文件"),
+                    disabled: model.status == nil || model.isSending
+                ) {
+                    model.stageFromClipboard()
+                }
+            }
+
+            // Staged Selection Queue
+            if !model.stagedItems.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text(tr("Selection (\(model.stagedItems.count))", "待发送队列（\(model.stagedItems.count) 项）"))
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Button(tr("Clear", "清空")) {
+                            model.clearStagedItems()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+
+                    ForEach(model.stagedItems) { item in
+                        HStack(spacing: 10) {
+                            Image(systemName: item.iconName)
+                                .foregroundStyle(Color.nearlaneVermilion)
+                                .frame(width: 18)
+                            Text(item.title)
+                                .font(.callout)
+                                .lineLimit(1)
+                            Text(item.badge)
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.secondary.opacity(0.14), in: Capsule())
+                            Spacer()
+                            Button {
+                                model.removeStagedItem(item)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.background, in: RoundedRectangle(cornerRadius: 8))
+                    }
+
+                    if !model.manualTargetAddr.trimmingCharacters(in: .whitespaces).isEmpty {
+                        HStack {
+                            Spacer()
+                            Button {
+                                let spki = model.peers.first(where: { $0.addresses.first == model.manualTargetAddr })?.known_spki_hash
+                                model.sendStagedItems(to: model.manualTargetAddr, fleetSPKI: spki)
+                            } label: {
+                                Label(
+                                    tr("Send \(model.stagedItems.count) item(s) to \(model.manualTargetAddr)", "发送这 \(model.stagedItems.count) 项至 \(model.manualTargetAddr)"),
+                                    systemImage: "paperplane.fill"
+                                )
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(model.status == nil || model.isSending)
+                        }
+                        .padding(.top, 2)
+                    } else {
+                        Text(tr("Tap a nearby device below or enter an IP:Port to send.", "点击下方在线设备的「发送」按钮，或在下方输入 IP:端口即可发送。"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(12)
+                .background(Color.nearlaneVermilion.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(Color.nearlaneVermilion.opacity(0.22), lineWidth: 1)
+                )
+            }
+
+            // Target IP:Port + Drag & Drop Zone
             HStack(spacing: 10) {
                 TextField(
                     tr("Target IP:Port (e.g. 192.168.40.12:53318) or click a peer below", "输入目标 IP:端口（如 192.168.40.12:53318）或在下方点选设备"),
@@ -994,20 +1442,22 @@ struct DevicesView: View {
                 )
                 .textFieldStyle(.roundedBorder)
 
-                Button {
-                    model.pickAndSendFiles(to: model.manualTargetAddr, fleetSPKI: nil)
-                } label: {
-                    Label(tr("Choose Files…", "选择文件…"), systemImage: "doc.badge.plus")
+                if !model.stagedItems.isEmpty {
+                    Button {
+                        let spki = model.peers.first(where: { $0.addresses.first == model.manualTargetAddr })?.known_spki_hash
+                        model.sendStagedItems(to: model.manualTargetAddr, fleetSPKI: spki)
+                    } label: {
+                        Label(tr("Send Queue", "发送队列"), systemImage: "paperplane.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(model.status == nil || model.manualTargetAddr.trimmingCharacters(in: .whitespaces).isEmpty || model.isSending)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(model.status == nil || model.manualTargetAddr.trimmingCharacters(in: .whitespaces).isEmpty || model.isSending)
             }
 
-            // Drag & Drop File Zone
             ZStack {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(
-                        isDropTargeted ? Color.nearlaneVermilion : Color.secondary.opacity(0.35),
+                        isDropTargeted ? Color.nearlaneVermilion : Color.secondary.opacity(0.32),
                         style: StrokeStyle(lineWidth: isDropTargeted ? 2 : 1.2, dash: [6, 4])
                     )
                     .background(
@@ -1017,49 +1467,30 @@ struct DevicesView: View {
 
                 HStack(spacing: 12) {
                     Image(systemName: "arrow.down.doc")
-                        .font(.title2)
+                        .font(.title3)
                         .foregroundStyle(isDropTargeted ? Color.nearlaneVermilion : .secondary)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(tr("Drag files or folders here to send immediately", "将文件或文件夹拖放到此处立即发送"))
+                        Text(tr("Drag files or folders here to add to queue", "将文件或文件夹拖放到此处加入待发送队列"))
                             .font(.subheadline.weight(.medium))
                         Text(
                             model.manualTargetAddr.isEmpty
-                                ? tr("Set a target IP:Port above or pick a nearby device first.", "请先在上方填写目标 IP:端口，或直接拖到下方在线设备卡片上。")
-                                : tr("Ready to send to \(model.manualTargetAddr)", "松手即可直接发送至 \(model.manualTargetAddr)")
+                                ? tr("Or drop directly onto a nearby device card below to send immediately.", "也可直接拖放到下方任意在线设备卡片上立即发送。")
+                                : tr("Target set: \(model.manualTargetAddr)", "当前目标：\(model.manualTargetAddr)")
                         )
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     }
                     Spacer()
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 14)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
             }
             .dropDestination(for: URL.self) { urls, _ in
                 guard !urls.isEmpty else { return false }
-                let addr = model.manualTargetAddr.isEmpty ? (model.peers.first?.addresses.first ?? "") : model.manualTargetAddr
-                model.sendFiles(to: addr, fleetSPKI: nil, urls: urls)
+                model.stageURLs(urls)
                 return true
             } isTargeted: { targeted in
                 isDropTargeted = targeted
-            }
-
-            // Quick Text / Clipboard Send
-            HStack(spacing: 10) {
-                TextField(tr("Send quick text snippet or URL…", "发送快捷文本或链接…"), text: $model.textToSend)
-                    .textFieldStyle(.roundedBorder)
-                Button(tr("Send Text", "发送文本")) {
-                    model.sendText(to: model.manualTargetAddr, fleetSPKI: nil, text: model.textToSend)
-                }
-                .disabled(model.status == nil || model.manualTargetAddr.isEmpty || model.textToSend.isEmpty || model.isSending)
-                Button(tr("Send Clipboard", "发送剪贴板")) {
-                    if let clip = NSPasteboard.general.string(forType: .string), !clip.isEmpty {
-                        model.sendText(to: model.manualTargetAddr, fleetSPKI: nil, text: clip, isClipboard: true)
-                    } else {
-                        model.setBanner(tr("Clipboard has no text.", "当前剪贴板中没有文本内容。"), kind: .info)
-                    }
-                }
-                .disabled(model.status == nil || model.manualTargetAddr.isEmpty || model.isSending)
             }
         }
         .padding(16)
@@ -1121,16 +1552,36 @@ struct DevicesView: View {
                                 model.manualTargetAddr = addr
                             }
                         }
-                        Button(tr("Send Files…", "发送文件…")) {
-                            if let addr = peer.addresses.first {
-                                model.pickAndSendFiles(to: addr, fleetSPKI: peer.known_spki_hash)
+                        if !model.stagedItems.isEmpty {
+                            Button(tr("Send (\(model.stagedItems.count))", "发送（\(model.stagedItems.count) 项）")) {
+                                if let addr = peer.addresses.first {
+                                    model.manualTargetAddr = addr
+                                    model.sendStagedItems(to: addr, fleetSPKI: peer.known_spki_hash)
+                                }
                             }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(model.isSending)
+                        } else {
+                            Button(tr("Send Files…", "发送文件…")) {
+                                if let addr = peer.addresses.first {
+                                    model.pickAndSendFiles(to: addr, fleetSPKI: peer.known_spki_hash)
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(model.isSending)
                         }
-                        .buttonStyle(.borderedProminent)
                     }
                     .padding(12)
                     .background(.background, in: RoundedRectangle(cornerRadius: 10))
-                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.08)))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(
+                                model.manualTargetAddr == peer.addresses.first
+                                    ? Color.nearlaneVermilion.opacity(0.65)
+                                    : Color.primary.opacity(0.08),
+                                lineWidth: model.manualTargetAddr == peer.addresses.first ? 1.5 : 1
+                            )
+                    )
                     .dropDestination(for: URL.self) { urls, _ in
                         guard let addr = peer.addresses.first, !urls.isEmpty else { return false }
                         model.sendFiles(to: addr, fleetSPKI: peer.known_spki_hash, urls: urls)
@@ -1649,5 +2100,139 @@ struct FloatingDropDockView: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(Color.nearlaneVermilion.opacity(0.35), lineWidth: 1)
         )
+    }
+}
+
+// MARK: - Category Send Tile & Text Composer Sheet
+
+struct SendCategoryTile: View {
+    let icon: String
+    let title: String
+    let subtitle: String
+    let disabled: Bool
+    let action: () -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 7) {
+                Image(systemName: icon)
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(disabled ? Color.secondary : Color.nearlaneVermilion)
+                Text(title)
+                    .font(.headline)
+                    .foregroundStyle(disabled ? .secondary : .primary)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 14)
+            .padding(.horizontal, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(isHovering && !disabled ? Color.nearlaneVermilion.opacity(0.09) : Color(nsColor: .controlBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(
+                        isHovering && !disabled ? Color.nearlaneVermilion.opacity(0.45) : Color.primary.opacity(0.09),
+                        lineWidth: 1
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .onHover { hovering in
+            isHovering = hovering
+        }
+    }
+}
+
+struct TextComposerSheet: View {
+    @ObservedObject var model: NearlaneViewModel
+    @Binding var isPresented: Bool
+    @State private var draft: String = ""
+
+    private var resolvedTarget: (addr: String, spki: String?)? {
+        let manual = model.manualTargetAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !manual.isEmpty {
+            let spki = model.peers.first(where: { $0.addresses.first == manual })?.known_spki_hash
+            return (manual, spki)
+        }
+        if let first = model.peers.first, let addr = first.addresses.first {
+            return (addr, first.known_spki_hash)
+        }
+        return nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label(tr("Send Text", "发送文本"), systemImage: "text.alignleft")
+                    .font(.title3.bold())
+                    .foregroundStyle(Color.nearlaneVermilion)
+                Spacer()
+                Button {
+                    if let clip = NSPasteboard.general.string(forType: .string), !clip.isEmpty {
+                        draft = clip
+                    }
+                } label: {
+                    Label(tr("Paste", "粘贴剪贴板"), systemImage: "doc.on.clipboard")
+                }
+                .controlSize(.small)
+            }
+
+            TextEditor(text: $draft)
+                .font(.system(.body, design: .monospaced))
+                .frame(minHeight: 160)
+                .padding(6)
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                )
+
+            if let target = resolvedTarget {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.right.circle.fill")
+                        .foregroundStyle(Color.nearlaneVermilion)
+                    Text(tr("Direct send target: \(target.addr)", "直接发送目标：\(target.addr)"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Text(tr("No target selected yet — add to queue, then tap any device.", "尚未选择目标设备，可先「加入待发送队列」，再点选设备发送。"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack {
+                Button(tr("Cancel", "取消")) {
+                    isPresented = false
+                }
+                .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button(tr("Add to Queue", "加入待发送队列")) {
+                    model.stageText(draft, isClipboard: false)
+                    isPresented = false
+                }
+                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button(tr("Send Now", "立即发送")) {
+                    if let target = resolvedTarget {
+                        model.sendText(to: target.addr, fleetSPKI: target.spki, text: draft, isClipboard: false)
+                        isPresented = false
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || resolvedTarget == nil || model.isSending)
+            }
+        }
+        .padding(20)
+        .frame(width: 480)
+        .onAppear {
+            draft = model.textToSend
+        }
     }
 }

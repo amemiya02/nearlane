@@ -227,6 +227,7 @@ pub unsafe extern "C" fn nearlane_mobile_status_json(handle: *const MobileNodeHa
         "fleet_count": node.engine.fleet_members().len(),
         "peers": node.engine.discovered_peers(),
         "pending_guest_offers": node.engine.pending_guest_offers(),
+        "recent_texts": node.engine.recent_texts(),
     });
     CString::new(val.to_string())
         .map(|s| s.into_raw())
@@ -302,6 +303,74 @@ pub unsafe extern "C" fn nearlane_mobile_send_files(
             .to_string(),
         ),
         Err(e) => to_cstring(serde_json::json!({"ok": false, "error": e.to_string()}).to_string()),
+    }
+}
+
+/// Send text or clipboard snippet from mobile node to target `ip:port`. Returns JSON result.
+///
+/// # Safety
+/// All non-null pointers must be valid UTF-8 C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nearlane_mobile_send_text(
+    handle: *const MobileNodeHandle,
+    target_addr: *const c_char,
+    fleet_spki_hex: *const c_char,
+    text: *const c_char,
+    is_clipboard: bool,
+) -> *mut c_char {
+    if handle.is_null() || target_addr.is_null() || text.is_null() {
+        return std::ptr::null_mut();
+    }
+    let node = unsafe { &*handle };
+    let Ok(addr_s) = unsafe { CStr::from_ptr(target_addr) }.to_str() else {
+        return std::ptr::null_mut();
+    };
+    let Ok(addr) = addr_s.parse::<SocketAddr>() else {
+        return to_cstring(serde_json::json!({"ok": false, "error": "invalid address"}).to_string());
+    };
+    let pin = if fleet_spki_hex.is_null() {
+        None
+    } else {
+        unsafe { CStr::from_ptr(fleet_spki_hex) }
+            .to_str()
+            .ok()
+            .filter(|s| !s.is_empty())
+            .and_then(|s| SpkiHash::from_hex(s).ok())
+    };
+    let Ok(body) = unsafe { CStr::from_ptr(text) }.to_str() else {
+        return to_cstring(serde_json::json!({"ok": false, "error": "invalid utf8"}).to_string());
+    };
+
+    let res = node
+        .runtime
+        .block_on(node.engine.send_text(addr, pin, body.to_string(), is_clipboard));
+    match res {
+        Ok(r) => to_cstring(
+            serde_json::json!({
+                "ok": true,
+                "bytes_sent": r.bytes_sent,
+            })
+            .to_string(),
+        ),
+        Err(e) => to_cstring(serde_json::json!({"ok": false, "error": e.to_string()}).to_string()),
+    }
+}
+
+/// Dismiss a received text/clipboard snippet from the mobile in-memory inbox.
+///
+/// # Safety
+/// `handle` and `transfer_id_hex` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nearlane_mobile_dismiss_text(
+    handle: *const MobileNodeHandle,
+    transfer_id_hex: *const c_char,
+) {
+    if handle.is_null() || transfer_id_hex.is_null() {
+        return;
+    }
+    let node = unsafe { &*handle };
+    if let Ok(tid) = unsafe { CStr::from_ptr(transfer_id_hex) }.to_str() {
+        node.engine.dismiss_text(tid);
     }
 }
 
@@ -437,6 +506,7 @@ pub mod android_jni {
                 "fleet_members": node.engine.fleet_members(),
                 "peers": node.engine.discovered_peers(),
                 "pending_guest_offers": node.engine.pending_guest_offers(),
+                "recent_texts": node.engine.recent_texts(),
                 "interfaces": doctor.interfaces,
                 "history": history,
             })
@@ -604,6 +674,7 @@ pub mod android_jni {
         target_addr: JString,
         fleet_spki_hex: JString,
         text: JString,
+        is_clipboard: jboolean,
     ) -> jstring {
         if handle == 0 {
             return return_jstr(&env, r#"{"ok":false,"error":"engine not running"}"#);
@@ -624,7 +695,7 @@ pub mod android_jni {
             let node = unsafe { &*(handle as *const MobileNodeHandle) };
             match node
                 .runtime
-                .block_on(node.engine.send_text(addr, pin, body, false))
+                .block_on(node.engine.send_text(addr, pin, body, is_clipboard != 0))
             {
                 Ok(r) => serde_json::json!({
                     "ok": true,
@@ -636,6 +707,25 @@ pub mod android_jni {
         })
         .unwrap_or_else(|_| r#"{"ok":false,"error":"panic"}"#.to_string());
         return_jstr(&env, &out)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_nearlane_android_NearlaneFfiBridge_nativeDismissText(
+        mut env: JNIEnv,
+        _class: JClass,
+        handle: jlong,
+        transfer_id_hex: JString,
+    ) {
+        if handle == 0 {
+            return;
+        }
+        let Some(tid) = jstr_opt(&mut env, &transfer_id_hex) else {
+            return;
+        };
+        let _ = std::panic::catch_unwind(|| {
+            let node = unsafe { &*(handle as *const MobileNodeHandle) };
+            node.engine.dismiss_text(&tid);
+        });
     }
 }
 

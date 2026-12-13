@@ -435,6 +435,15 @@ fn render_human(l10n: &Localizer, resp: IpcResponse) -> Result<()> {
         IpcResponse::DiagExported { path } => {
             println!("{}: {path}", l10n.tr("action-export-diag", &[]));
         }
+        IpcResponse::RecentTexts(items) => {
+            if items.is_empty() {
+                println!("(no received texts)");
+            } else {
+                for item in items {
+                    println!("[{}] {} — {}", item.kind, item.peer_name, item.text);
+                }
+            }
+        }
         IpcResponse::Subscribed => {}
     }
     Ok(())

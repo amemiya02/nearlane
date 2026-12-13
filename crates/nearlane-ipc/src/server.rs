@@ -384,6 +384,11 @@ async fn dispatch_request(engine: &NearlaneEngine, req: IpcRequest) -> IpcRespon
                 message: e.to_string(),
             },
         },
+        IpcRequest::RecentTexts => IpcResponse::RecentTexts(engine.recent_texts()),
+        IpcRequest::DismissText { transfer_id_hex } => {
+            engine.dismiss_text(&transfer_id_hex);
+            IpcResponse::Ok
+        }
         IpcRequest::SetVisibility { mode } => match engine.set_visibility(mode) {
             Ok(()) => IpcResponse::Ok,
             Err(e) => IpcResponse::Error {

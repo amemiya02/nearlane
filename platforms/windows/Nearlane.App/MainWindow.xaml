@@ -5,21 +5,93 @@
     Title="Nearlane">
     <NavigationView x:Name="NavView" PaneDisplayMode="Left" IsSettingsVisible="True">
         <NavigationView.MenuItems>
+            <NavigationViewItem Content="Devices &amp; Send" Tag="send" Icon="Send" />
             <NavigationViewItem Content="My Fleet" Tag="fleet" Icon="AllApps" />
-            <NavigationViewItem Content="Nearby Guest" Tag="guest" Icon="People" />
             <NavigationViewItem Content="Pair Device" Tag="pair" Icon="AddFriend" />
             <NavigationViewItem Content="Link Doctor" Tag="doctor" Icon="Repair" />
         </NavigationView.MenuItems>
         <ScrollViewer Padding="24">
-            <StackPanel Spacing="16">
-                <TextBlock x:Name="HeaderTitle" Style="{ThemeResource TitleTextBlockStyle}" Text="Nearlane" />
-                <TextBlock x:Name="StatusText" Style="{ThemeResource BodyTextBlockStyle}" />
-                <StackPanel Orientation="Horizontal" Spacing="12">
-                    <Button x:Name="RefreshBtn" Content="Refresh" Click="OnRefreshClick" />
+            <StackPanel Spacing="18" MaxWidth="820" HorizontalAlignment="Stretch">
+                <!-- Header & Local Node Status -->
+                <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Spacing="4">
+                        <TextBlock x:Name="HeaderTitle" Style="{ThemeResource TitleTextBlockStyle}" Text="Nearlane" />
+                        <TextBlock x:Name="StatusText" Style="{ThemeResource BodyTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                        <Button x:Name="RefreshBtn" Content="Refresh" Click="OnRefreshClick" />
+                        <Button x:Name="UpdatesBtn" Content="Check Updates" Click="OnCheckUpdatesClick" />
+                    </StackPanel>
+                </Grid>
+
+                <!-- Feedback InfoBar -->
+                <InfoBar x:Name="FeedbackBar" IsOpen="False" Severity="Informational" />
+
+                <!-- Received Text & Clipboard Inbox -->
+                <StackPanel x:Name="ReceivedTextsPanel" Spacing="8" Visibility="Collapsed">
+                    <TextBlock Text="Received Text &amp; Clipboard" Style="{ThemeResource SubtitleTextBlockStyle}" />
+                    <StackPanel x:Name="ReceivedTextsList" Spacing="8" />
+                </StackPanel>
+
+                <!-- 4-Category Send Selector (Files / Folder / Text / Clipboard) -->
+                <StackPanel Spacing="10">
+                    <TextBlock Text="Select Content to Send" Style="{ThemeResource SubtitleTextBlockStyle}" />
+                    <Grid ColumnDefinitions="*,*,*,*" ColumnSpacing="12">
+                        <Button Grid.Column="0" HorizontalAlignment="Stretch" Padding="12,16" Click="OnPickFilesClick">
+                            <StackPanel Spacing="6" HorizontalAlignment="Center">
+                                <FontIcon Glyph="&#xE8A5;" FontSize="22" Foreground="#FFD93B18" />
+                                <TextBlock Text="Files / 文件" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+                        <Button Grid.Column="1" HorizontalAlignment="Stretch" Padding="12,16" Click="OnPickFolderClick">
+                            <StackPanel Spacing="6" HorizontalAlignment="Center">
+                                <FontIcon Glyph="&#xE8B7;" FontSize="22" Foreground="#FFD93B18" />
+                                <TextBlock Text="Folder / 文件夹" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+                        <Button Grid.Column="2" HorizontalAlignment="Stretch" Padding="12,16" Click="OnComposeTextClick">
+                            <StackPanel Spacing="6" HorizontalAlignment="Center">
+                                <FontIcon Glyph="&#xE8E4;" FontSize="22" Foreground="#FFD93B18" />
+                                <TextBlock Text="Text / 文本" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+                        <Button Grid.Column="3" HorizontalAlignment="Stretch" Padding="12,16" Click="OnStageClipboardClick">
+                            <StackPanel Spacing="6" HorizontalAlignment="Center">
+                                <FontIcon Glyph="&#xE77F;" FontSize="22" Foreground="#FFD93B18" />
+                                <TextBlock Text="Clipboard / 剪贴板" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+                    </Grid>
+                </StackPanel>
+
+                <!-- Staged Selection Queue -->
+                <StackPanel x:Name="StagedPanel" Spacing="8" Visibility="Collapsed">
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock x:Name="StagedHeader" Text="Selection" Style="{ThemeResource BodyStrongTextBlockStyle}" VerticalAlignment="Center" />
+                        <Button Grid.Column="1" Content="Clear" Click="OnClearStagedClick" />
+                    </Grid>
+                    <StackPanel x:Name="StagedList" Spacing="6" />
+                </StackPanel>
+
+                <!-- Target IP:Port + Send Button -->
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
+                    <TextBox x:Name="TargetAddrBox" PlaceholderText="Target IP:Port (e.g. 192.168.40.214:53318) or click a nearby device below" />
+                    <Button Grid.Column="1" x:Name="SendQueueBtn" Content="Send Queue" Style="{ThemeResource AccentButtonStyle}" Click="OnSendQueueClick" />
+                </Grid>
+
+                <!-- Discovered Nearby LAN Devices -->
+                <StackPanel Spacing="8">
+                    <TextBlock Text="Nearby Devices (LAN mDNS)" Style="{ThemeResource SubtitleTextBlockStyle}" />
+                    <StackPanel x:Name="PeersList" Spacing="8" />
+                </StackPanel>
+
+                <!-- Fleet Pairing & Diagnostics -->
+                <StackPanel Orientation="Horizontal" Spacing="10">
                     <Button x:Name="PairBtn" Content="Open 120s Pairing" Click="OnOpenPairingClick" />
                     <Button x:Name="DiagBtn" Content="Export Diagnostics" Click="OnExportDiagClick" />
                 </StackPanel>
-                <TextBox x:Name="OutputBox" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="260" />
+
+                <TextBox x:Name="OutputBox" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="140" />
             </StackPanel>
         </ScrollViewer>
     </NavigationView>

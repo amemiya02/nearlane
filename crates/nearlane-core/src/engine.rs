@@ -1,7 +1,7 @@
 //! `NearlaneEngine` — Unified Core Runtime Orchestrating Discovery, Pairing, Transfers,
 //! Fleet Roster Sync, Guest Approval Queue, Offline Queue, and Diagnostics.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -102,6 +102,17 @@ pub struct PendingGuestOfferInfo {
     pub created_at_ms: i64,
 }
 
+/// A recently received text or clipboard snippet retained in memory (no disk write §5.4)
+/// so desktop and mobile UIs can display and copy it on demand.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReceivedTextItem {
+    pub transfer_id_hex: String,
+    pub peer_name: String,
+    pub kind: String,
+    pub text: String,
+    pub timestamp_ms: i64,
+}
+
 struct PendingGuestEntry {
     info: PendingGuestOfferInfo,
     peer_spki: SpkiHash,
@@ -155,6 +166,7 @@ pub struct NearlaneEngine {
     pairing_window: Arc<Mutex<Option<PairingWindow>>>,
     guest_gatekeeper: Arc<Mutex<GuestGatekeeper>>,
     pending_guest_offers: Arc<Mutex<HashMap<String, PendingGuestEntry>>>,
+    recent_texts: Arc<Mutex<VecDeque<ReceivedTextItem>>>,
     active_links: Arc<RwLock<HashMap<[u8; 16], Arc<MultiPathLink>>>>,
     events_tx: broadcast::Sender<CoreEvent>,
     space_reserve_bytes: u64,
@@ -194,10 +206,18 @@ impl NearlaneEngine {
 
         let policy = store.load_policy()?;
         // §6.1 Recovery on startup across all whitelisted delivery roots!
-        let _ = recover_staging_dirs(&policy.default_root);
+        // Run off the startup critical path so macOS TCC prompts (e.g. ~/Downloads) never block QUIC/mDNS/IPC boot.
+        let mut recovery_roots = vec![policy.default_root.clone()];
         for dr in &policy.delivery_roots {
-            let _ = recover_staging_dirs(&dr.path);
+            if !recovery_roots.contains(&dr.path) {
+                recovery_roots.push(dr.path.clone());
+            }
         }
+        tokio::task::spawn_blocking(move || {
+            for root in recovery_roots {
+                let _ = recover_staging_dirs(&root);
+            }
+        });
         let policy = Arc::new(RwLock::new(policy));
 
         let unicast_cache = Arc::new(RwLock::new(store.load_unicast_cache()?));
@@ -282,6 +302,7 @@ impl NearlaneEngine {
             pairing_window: Arc::new(Mutex::new(None)),
             guest_gatekeeper,
             pending_guest_offers: Arc::new(Mutex::new(HashMap::new())),
+            recent_texts: Arc::new(Mutex::new(VecDeque::with_capacity(32))),
             active_links: Arc::new(RwLock::new(HashMap::new())),
             events_tx,
             space_reserve_bytes: cfg.space_reserve_bytes,
@@ -520,6 +541,19 @@ impl NearlaneEngine {
             .values()
             .map(|e| e.info.clone())
             .collect()
+    }
+
+    /// Return recently received text/clipboard snippets (newest first, memory-only §5.4).
+    pub fn recent_texts(&self) -> Vec<ReceivedTextItem> {
+        self.recent_texts.lock().iter().cloned().collect()
+    }
+
+    /// Remove a received text/clipboard snippet from the in-memory inbox.
+    pub fn dismiss_text(&self, transfer_id_hex: &str) -> bool {
+        let mut ring = self.recent_texts.lock();
+        let before = ring.len();
+        ring.retain(|item| item.transfer_id_hex != transfer_id_hex);
+        ring.len() < before
     }
 
     /// Accept or decline a pending Guest transfer offer (§1.4, §6.7).
@@ -1074,8 +1108,43 @@ impl NearlaneEngine {
                                     kind,
                                     text,
                                 }) => {
+                                    let tid_hex = hex::encode(transfer_id);
+                                    let ts_ms = now_unix_ms();
+                                    let byte_len = text.len() as u64;
+                                    let kind_label = if kind == nearlane_proto::transfer_kind::CLIPBOARD {
+                                        "clipboard".to_string()
+                                    } else {
+                                        "text".to_string()
+                                    };
+                                    {
+                                        let mut ring = self.recent_texts.lock();
+                                        ring.push_front(ReceivedTextItem {
+                                            transfer_id_hex: tid_hex.clone(),
+                                            peer_name: hello.device_name.clone(),
+                                            kind: kind_label,
+                                            text: text.clone(),
+                                            timestamp_ms: ts_ms,
+                                        });
+                                        while ring.len() > 32 {
+                                            ring.pop_back();
+                                        }
+                                    }
+                                    let _ = self.store.append_history(&TransferHistoryRecord {
+                                        transfer_id_hex: tid_hex.clone(),
+                                        direction: "receive".into(),
+                                        peer_name: hello.device_name.clone(),
+                                        peer_spki_hex: peer_spki_hash.to_hex(),
+                                        trust_mode: if is_fleet { "fleet".into() } else { "guest".into() },
+                                        status: "completed".into(),
+                                        total_bytes: byte_len,
+                                        committed_entries: 1,
+                                        rejected_entries: 0,
+                                        skipped_entries: 0,
+                                        timestamp_ms: ts_ms,
+                                        dest_path: None,
+                                    });
                                     let _ = self.events_tx.send(CoreEvent::TextReceived {
-                                        transfer_id_hex: hex::encode(transfer_id),
+                                        transfer_id_hex: tid_hex,
                                         peer_name: hello.device_name.clone(),
                                         kind,
                                         text,

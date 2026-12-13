@@ -12,8 +12,12 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -24,26 +28,55 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 import java.util.concurrent.Executors
 
 private val SignalVermilion = Color(0xFFD93B18)
 private val SignalVermilionLight = Color(0xFFF05432)
 private val CarbonSurface = Color(0xFF14161A)
 private val CarbonCard = Color(0xFF1C1F25)
+private val CarbonTile = Color(0xFF232730)
 private val OnlineGreen = Color(0xFF22C55E)
+
+enum class SendCategoryIcon {
+    FILE, FOLDER, MEDIA, TEXT, CLIPBOARD
+}
+
+sealed class AndroidStagedPayload {
+    data class FileUri(val uri: Uri) : AndroidStagedPayload()
+    data class FolderTree(val treeUri: Uri) : AndroidStagedPayload()
+    data class MediaUri(val uri: Uri) : AndroidStagedPayload()
+    data class TextSnippet(val text: String, val isClipboard: Boolean) : AndroidStagedPayload()
+}
+
+data class AndroidStagedEntry(
+    val id: String = UUID.randomUUID().toString(),
+    val label: String,
+    val badge: String,
+    val icon: SendCategoryIcon,
+    val payload: AndroidStagedPayload
+)
 
 class MainActivity : ComponentActivity() {
     private val ioExecutor = Executors.newSingleThreadExecutor()
-    private val pendingSharedUris = mutableStateListOf<Uri>()
+    private val stagedEntries = mutableStateListOf<AndroidStagedEntry>()
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -68,13 +101,27 @@ class MainActivity : ComponentActivity() {
             )
             MaterialTheme(colorScheme = scheme) {
                 NearlaneAndroidApp(
-                    sharedUris = pendingSharedUris,
-                    onClearSharedUris = { pendingSharedUris.clear() },
-                    onSendUris = { targetAddr, spkiHex, uris ->
-                        sendUrisAsync(targetAddr, spkiHex, uris)
+                    stagedEntries = stagedEntries,
+                    onStageFiles = { uris -> stageFileUris(uris, isMedia = false) },
+                    onStageMedia = { uris -> stageFileUris(uris, isMedia = true) },
+                    onStageFolder = { treeUri -> stageFolderUri(treeUri) },
+                    onStageText = { text, isClipboard -> stageText(text, isClipboard) },
+                    onRemoveStaged = { id -> stagedEntries.removeAll { it.id == id } },
+                    onClearStaged = { stagedEntries.clear() },
+                    onSendStaged = { targetAddr, spkiHex ->
+                        sendStagedBatchAsync(targetAddr, spkiHex)
                     },
-                    onSendText = { targetAddr, spkiHex, text ->
-                        sendTextAsync(targetAddr, spkiHex, text)
+                    onSendTextDirect = { targetAddr, spkiHex, text, isClipboard ->
+                        sendTextAsync(targetAddr, spkiHex, text, isClipboard)
+                    },
+                    onDismissReceivedText = { transferIdHex ->
+                        ioExecutor.execute {
+                            val h = NearlaneRuntime.nativeHandle
+                            if (h != 0L) {
+                                NearlaneFfiBridge.nativeDismissText(h, transferIdHex)
+                                NearlaneRuntime.refreshFromEngine()
+                            }
+                        }
                     },
                     onSetVisibility = { mode ->
                         ioExecutor.execute {
@@ -146,18 +193,75 @@ class MainActivity : ComponentActivity() {
         extractSharedUris(intent)
     }
 
+    private fun stageFileUris(uris: List<Uri>, isMedia: Boolean) {
+        var added = 0
+        for (uri in uris) {
+            val name = NearlaneRuntime.resolveDisplayName(this, uri, isTree = false)
+            stagedEntries.add(
+                AndroidStagedEntry(
+                    label = name,
+                    badge = if (isMedia) "媒体" else "文件",
+                    icon = if (isMedia) SendCategoryIcon.MEDIA else SendCategoryIcon.FILE,
+                    payload = if (isMedia) AndroidStagedPayload.MediaUri(uri) else AndroidStagedPayload.FileUri(uri)
+                )
+            )
+            added++
+        }
+        if (added > 0) {
+            NearlaneRuntime.setBanner("已添加 $added 项到待发送队列，请点击下方设备发送")
+        }
+    }
+
+    private fun stageFolderUri(treeUri: Uri) {
+        val name = NearlaneRuntime.resolveDisplayName(this, treeUri, isTree = true)
+        stagedEntries.add(
+            AndroidStagedEntry(
+                label = name,
+                badge = "文件夹",
+                icon = SendCategoryIcon.FOLDER,
+                payload = AndroidStagedPayload.FolderTree(treeUri)
+            )
+        )
+        NearlaneRuntime.setBanner("已添加文件夹「$name」到待发送队列（将保留完整目录结构）")
+    }
+
+    private fun stageText(text: String, isClipboard: Boolean) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        val oneLine = trimmed.replace('\n', ' ')
+        val preview = if (oneLine.length > 42) oneLine.take(42) + "…" else oneLine
+        stagedEntries.add(
+            AndroidStagedEntry(
+                label = preview,
+                badge = if (isClipboard) "剪贴板" else "文本",
+                icon = if (isClipboard) SendCategoryIcon.CLIPBOARD else SendCategoryIcon.TEXT,
+                payload = AndroidStagedPayload.TextSnippet(trimmed, isClipboard)
+            )
+        )
+        NearlaneRuntime.setBanner(if (isClipboard) "已读取剪贴板并加入待发送队列" else "文本已加入待发送队列")
+    }
+
     private fun extractSharedUris(intent: Intent?) {
         if (intent == null) return
         when (intent.action) {
             Intent.ACTION_SEND -> {
                 @Suppress("DEPRECATION")
                 val uri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
-                if (uri != null) pendingSharedUris.add(uri)
+                if (uri != null) {
+                    stageFileUris(listOf(uri), isMedia = intent.type?.startsWith("image/") == true || intent.type?.startsWith("video/") == true)
+                } else {
+                    val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                    if (!sharedText.isNullOrBlank()) {
+                        stageText(sharedText, isClipboard = false)
+                    }
+                }
             }
             Intent.ACTION_SEND_MULTIPLE -> {
                 @Suppress("DEPRECATION")
                 val uris = intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
-                if (uris != null) pendingSharedUris.addAll(uris)
+                if (!uris.isNullOrEmpty()) {
+                    stageFileUris(uris, isMedia = intent.type?.startsWith("image/") == true || intent.type?.startsWith("video/") == true)
+                }
             }
         }
     }
@@ -186,8 +290,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun sendUrisAsync(targetAddr: String, spkiHex: String?, uris: List<Uri>) {
-        if (targetAddr.isBlank() || uris.isEmpty()) return
+    private fun sendStagedBatchAsync(targetAddr: String, spkiHex: String?) {
+        val snapshot = stagedEntries.toList()
+        if (targetAddr.isBlank() || snapshot.isEmpty()) return
+        val sentIds = snapshot.map { it.id }.toSet()
+
         ioExecutor.execute {
             val h = NearlaneRuntime.nativeHandle
             if (h == 0L) {
@@ -195,20 +302,61 @@ class MainActivity : ComponentActivity() {
                 return@execute
             }
             NearlaneRuntime.setBusy(true)
-            NearlaneRuntime.setBanner("正在向 $targetAddr 发送 ${uris.size} 个文件…")
+            NearlaneRuntime.setBanner("正在向 $targetAddr 发送 ${snapshot.size} 个项目…")
+
+            val fileUris = mutableListOf<Uri>()
+            val folderTrees = mutableListOf<Uri>()
+            val textItems = mutableListOf<Pair<String, Boolean>>()
+            for (item in snapshot) {
+                when (val p = item.payload) {
+                    is AndroidStagedPayload.FileUri -> fileUris.add(p.uri)
+                    is AndroidStagedPayload.MediaUri -> fileUris.add(p.uri)
+                    is AndroidStagedPayload.FolderTree -> folderTrees.add(p.treeUri)
+                    is AndroidStagedPayload.TextSnippet -> textItems.add(p.text to p.isClipboard)
+                }
+            }
+
             var tempDir: java.io.File? = null
+            var totalCommitted = 0L
+            var totalBytes = 0L
+            var errorMsg: String? = null
+
             try {
-                val (dir, paths) = NearlaneRuntime.stageUrisToTempPaths(this, uris)
-                tempDir = dir
-                val jsonPaths = JSONArray(paths).toString()
-                val raw = NearlaneFfiBridge.nativeSendFiles(h, targetAddr.trim(), spkiHex, jsonPaths)
-                val obj = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
-                if (obj.optBoolean("ok", false)) {
-                    val committed = obj.optLong("committed", paths.size.toLong())
-                    val bytes = obj.optLong("bytes_sent", 0L)
-                    NearlaneRuntime.setBanner("发送成功：$committed 项 (${formatBytes(bytes)})")
+                if (fileUris.isNotEmpty() || folderTrees.isNotEmpty()) {
+                    val (dir, paths) = NearlaneRuntime.stageUrisToTempPaths(this, fileUris, folderTrees)
+                    tempDir = dir
+                    if (paths.isNotEmpty()) {
+                        val jsonPaths = JSONArray(paths).toString()
+                        val raw = NearlaneFfiBridge.nativeSendFiles(h, targetAddr.trim(), spkiHex, jsonPaths)
+                        val obj = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+                        if (obj.optBoolean("ok", false)) {
+                            totalCommitted += obj.optLong("committed", paths.size.toLong())
+                            totalBytes += obj.optLong("bytes_sent", 0L)
+                        } else {
+                            errorMsg = obj.optString("error", raw)
+                        }
+                    }
+                }
+
+                if (errorMsg == null) {
+                    for ((body, isClip) in textItems) {
+                        val raw = NearlaneFfiBridge.nativeSendText(h, targetAddr.trim(), spkiHex, body, isClip)
+                        val obj = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+                        if (obj.optBoolean("ok", false)) {
+                            totalCommitted += 1L
+                            totalBytes += obj.optLong("bytes_sent", body.toByteArray().size.toLong())
+                        } else {
+                            errorMsg = obj.optString("error", raw)
+                            break
+                        }
+                    }
+                }
+
+                if (errorMsg == null) {
+                    runOnUiThread { stagedEntries.removeAll { it.id in sentIds } }
+                    NearlaneRuntime.setBanner("发送成功：$totalCommitted 项 (${formatBytes(totalBytes)})")
                 } else {
-                    NearlaneRuntime.setBanner("发送失败：${obj.optString("error", raw)}")
+                    NearlaneRuntime.setBanner("发送失败：$errorMsg")
                 }
             } catch (e: Exception) {
                 NearlaneRuntime.setBanner("发送异常：${e.message}")
@@ -220,17 +368,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun sendTextAsync(targetAddr: String, spkiHex: String?, text: String) {
+    private fun sendTextAsync(targetAddr: String, spkiHex: String?, text: String, isClipboard: Boolean) {
         if (targetAddr.isBlank() || text.isBlank()) return
         ioExecutor.execute {
             val h = NearlaneRuntime.nativeHandle
             if (h == 0L) return@execute
             NearlaneRuntime.setBusy(true)
-            val raw = NearlaneFfiBridge.nativeSendText(h, targetAddr.trim(), spkiHex, text)
+            val raw = NearlaneFfiBridge.nativeSendText(h, targetAddr.trim(), spkiHex, text, isClipboard)
             val obj = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
             NearlaneRuntime.setBusy(false)
             if (obj.optBoolean("ok", false)) {
-                NearlaneRuntime.setBanner("文本已发送至 $targetAddr")
+                NearlaneRuntime.setBanner(if (isClipboard) "剪贴板已发送至 $targetAddr" else "文本已发送至 $targetAddr")
             } else {
                 NearlaneRuntime.setBanner("文本发送失败：${obj.optString("error", raw)}")
             }
@@ -253,13 +401,133 @@ private fun formatBytes(bytes: Long): String {
     }
 }
 
+@Composable
+private fun CategoryVectorIcon(kind: SendCategoryIcon, tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier.size(22.dp)) {
+        val w = size.width
+        val h = size.height
+        val stroke = Stroke(width = w * 0.095f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        when (kind) {
+            SendCategoryIcon.FILE -> {
+                val p = Path().apply {
+                    moveTo(w * 0.22f, h * 0.12f)
+                    lineTo(w * 0.60f, h * 0.12f)
+                    lineTo(w * 0.80f, h * 0.32f)
+                    lineTo(w * 0.80f, h * 0.88f)
+                    lineTo(w * 0.22f, h * 0.88f)
+                    close()
+                }
+                drawPath(p, color = tint, style = stroke)
+                drawLine(tint, Offset(w * 0.60f, h * 0.12f), Offset(w * 0.60f, h * 0.32f), strokeWidth = stroke.width, cap = StrokeCap.Round)
+                drawLine(tint, Offset(w * 0.60f, h * 0.32f), Offset(w * 0.80f, h * 0.32f), strokeWidth = stroke.width, cap = StrokeCap.Round)
+            }
+            SendCategoryIcon.FOLDER -> {
+                val p = Path().apply {
+                    moveTo(w * 0.12f, h * 0.24f)
+                    lineTo(w * 0.42f, h * 0.24f)
+                    lineTo(w * 0.52f, h * 0.34f)
+                    lineTo(w * 0.88f, h * 0.34f)
+                    lineTo(w * 0.88f, h * 0.82f)
+                    lineTo(w * 0.12f, h * 0.82f)
+                    close()
+                }
+                drawPath(p, color = tint, style = stroke)
+            }
+            SendCategoryIcon.MEDIA -> {
+                drawRoundRect(
+                    color = tint,
+                    topLeft = Offset(w * 0.12f, h * 0.18f),
+                    size = Size(w * 0.76f, h * 0.64f),
+                    cornerRadius = CornerRadius(w * 0.10f, w * 0.10f),
+                    style = stroke
+                )
+                drawCircle(color = tint, radius = w * 0.08f, center = Offset(w * 0.34f, h * 0.38f))
+                val m = Path().apply {
+                    moveTo(w * 0.18f, h * 0.74f)
+                    lineTo(w * 0.44f, h * 0.52f)
+                    lineTo(w * 0.58f, h * 0.64f)
+                    lineTo(w * 0.72f, h * 0.48f)
+                    lineTo(w * 0.84f, h * 0.74f)
+                }
+                drawPath(m, color = tint, style = stroke)
+            }
+            SendCategoryIcon.TEXT -> {
+                drawLine(tint, Offset(w * 0.16f, h * 0.28f), Offset(w * 0.84f, h * 0.28f), strokeWidth = stroke.width, cap = StrokeCap.Round)
+                drawLine(tint, Offset(w * 0.16f, h * 0.50f), Offset(w * 0.84f, h * 0.50f), strokeWidth = stroke.width, cap = StrokeCap.Round)
+                drawLine(tint, Offset(w * 0.16f, h * 0.72f), Offset(w * 0.58f, h * 0.72f), strokeWidth = stroke.width, cap = StrokeCap.Round)
+            }
+            SendCategoryIcon.CLIPBOARD -> {
+                drawRoundRect(
+                    color = tint,
+                    topLeft = Offset(w * 0.20f, h * 0.22f),
+                    size = Size(w * 0.60f, h * 0.68f),
+                    cornerRadius = CornerRadius(w * 0.08f, w * 0.08f),
+                    style = stroke
+                )
+                drawRoundRect(
+                    color = tint,
+                    topLeft = Offset(w * 0.34f, h * 0.12f),
+                    size = Size(w * 0.32f, h * 0.16f),
+                    cornerRadius = CornerRadius(w * 0.06f, w * 0.06f),
+                    style = stroke
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CategorySendTile(
+    icon: SendCategoryIcon,
+    label: String,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+        color = CarbonTile,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, SignalVermilionLight.copy(alpha = if (enabled) 0.26f else 0.10f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 14.dp, horizontal = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            CategoryVectorIcon(
+                kind = icon,
+                tint = if (enabled) SignalVermilionLight else Color(0xFF6B7280)
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = if (enabled) Color(0xFFF3F4F6) else Color(0xFF6B7280),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NearlaneAndroidApp(
-    sharedUris: List<Uri>,
-    onClearSharedUris: () -> Unit,
-    onSendUris: (String, String?, List<Uri>) -> Unit,
-    onSendText: (String, String?, String) -> Unit,
+    stagedEntries: List<AndroidStagedEntry>,
+    onStageFiles: (List<Uri>) -> Unit,
+    onStageMedia: (List<Uri>) -> Unit,
+    onStageFolder: (Uri) -> Unit,
+    onStageText: (String, Boolean) -> Unit,
+    onRemoveStaged: (String) -> Unit,
+    onClearStaged: () -> Unit,
+    onSendStaged: (String, String?) -> Unit,
+    onSendTextDirect: (String, String?, String, Boolean) -> Unit,
+    onDismissReceivedText: (String) -> Unit,
     onSetVisibility: (String) -> Unit,
     onRespondGuest: (String, Boolean, Boolean) -> Unit,
     onOpenPairing: () -> Unit,
@@ -272,17 +540,93 @@ fun NearlaneAndroidApp(
     val context = LocalContext.current
 
     var manualAddr by remember { mutableStateOf("") }
-    var quickText by remember { mutableStateOf("") }
     var pairInput by remember { mutableStateOf("") }
-    var pendingTargetAddr by remember { mutableStateOf("") }
-    var pendingTargetSpki by remember { mutableStateOf<String?>(null) }
+    var showTextDialog by remember { mutableStateOf(false) }
+    var textDraft by remember { mutableStateOf("") }
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
-        if (uris.isNotEmpty() && pendingTargetAddr.isNotBlank()) {
-            onSendUris(pendingTargetAddr, pendingTargetSpki, uris)
+        if (uris.isNotEmpty()) {
+            onStageFiles(uris)
         }
+    }
+
+    val folderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            onStageFolder(treeUri)
+        }
+    }
+
+    val mediaPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(50)
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            onStageMedia(uris)
+        }
+    }
+
+    if (showTextDialog) {
+        AlertDialog(
+            onDismissRequest = { showTextDialog = false },
+            containerColor = CarbonCard,
+            title = { Text("发送文本", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = textDraft,
+                        onValueChange = { textDraft = it },
+                        label = { Text("输入文字、代码或链接…") },
+                        minLines = 4,
+                        maxLines = 8,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    TextButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                            if (clip.isNotBlank()) textDraft = clip
+                        }
+                    ) {
+                        Text("粘贴剪贴板", color = SignalVermilionLight)
+                    }
+                }
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        enabled = textDraft.isNotBlank(),
+                        onClick = {
+                            onStageText(textDraft, false)
+                            textDraft = ""
+                            showTextDialog = false
+                        }
+                    ) {
+                        Text("加入队列")
+                    }
+                    val directTarget = manualAddr.trim().ifBlank { ui.peers.firstOrNull()?.address.orEmpty() }
+                    val directSpki = ui.peers.firstOrNull { it.address == directTarget }?.spkiHex
+                    Button(
+                        enabled = !ui.busy && textDraft.isNotBlank() && directTarget.isNotBlank(),
+                        colors = ButtonDefaults.buttonColors(containerColor = SignalVermilion),
+                        onClick = {
+                            onSendTextDirect(directTarget, directSpki, textDraft.trim(), false)
+                            textDraft = ""
+                            showTextDialog = false
+                        }
+                    ) {
+                        Text("立即发送")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTextDialog = false }) {
+                    Text("取消", color = Color(0xFF9CA3AF))
+                }
+            }
+        )
     }
 
     Scaffold(
@@ -341,25 +685,6 @@ fun NearlaneAndroidApp(
                 }
             }
 
-            // Shared Files Ready Banner
-            if (sharedUris.isNotEmpty()) {
-                item {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = SignalVermilion.copy(alpha = 0.25f)),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text("已待发 ${sharedUris.size} 个分享文件，点击下方任意设备立即发送", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                            TextButton(onClick = onClearSharedUris) { Text("取消") }
-                        }
-                    }
-                }
-            }
-
             // 1. Local Device Status Card
             item {
                 Card(
@@ -397,7 +722,6 @@ fun NearlaneAndroidApp(
                             }
                         }
 
-                        // Visibility Toggle Chips
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             listOf(
                                 "Everyone" to stringResource(R.string.visibility_everyone),
@@ -423,7 +747,71 @@ fun NearlaneAndroidApp(
                 }
             }
 
-            // 2. Pending Incoming Guest Offers (6-digit SAS verification!)
+            // 2. Received Text & Clipboard Inbox
+            if (ui.recentTexts.isNotEmpty()) {
+                item {
+                    Text("收到的文本与剪贴板", style = MaterialTheme.typography.titleSmall, color = SignalVermilionLight)
+                }
+                items(ui.recentTexts, key = { it.transferIdHex }) { snippet ->
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF241B18)),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, SignalVermilion.copy(alpha = 0.35f))
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(snippet.peerName, fontWeight = FontWeight.Bold)
+                                    Surface(
+                                        color = SignalVermilion.copy(alpha = 0.25f),
+                                        shape = RoundedCornerShape(99.dp)
+                                    ) {
+                                        Text(
+                                            text = if (snippet.kind == "clipboard") "剪贴板" else "文本",
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = SignalVermilionLight
+                                        )
+                                    }
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Button(
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = SignalVermilion),
+                                        onClick = {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            cm.setPrimaryClip(ClipData.newPlainText("Nearlane Text", snippet.text))
+                                            NearlaneRuntime.setBanner("已复制到系统剪贴板")
+                                        }
+                                    ) {
+                                        Text("复制", style = MaterialTheme.typography.labelMedium)
+                                    }
+                                    TextButton(onClick = { onDismissReceivedText(snippet.transferIdHex) }) {
+                                        Text("关闭", color = Color(0xFF9CA3AF), style = MaterialTheme.typography.labelMedium)
+                                    }
+                                }
+                            }
+                            Text(
+                                text = snippet.text,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = Color(0xFFE5E7EB),
+                                maxLines = 5,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 3. Pending Incoming Guest Offers (6-digit SAS verification)
             if (ui.guestOffers.isNotEmpty()) {
                 item {
                     Text("待确认的传入传输", style = MaterialTheme.typography.titleSmall, color = SignalVermilionLight)
@@ -474,7 +862,180 @@ fun NearlaneAndroidApp(
                 }
             }
 
-            // 3. Discovered Nearby LAN Devices (NsdManager + Rust mDNS)
+            // 4. 5-Category Send Selector (文件 · 文件夹 · 媒体 · 文本 · 剪贴板)
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = CarbonCard),
+                    shape = RoundedCornerShape(16.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("选择要发送的内容", style = MaterialTheme.typography.titleSmall, color = SignalVermilionLight)
+                            if (ui.busy) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            }
+                        }
+
+                        // Row 1: 文件 / 文件夹 / 媒体
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CategorySendTile(
+                                icon = SendCategoryIcon.FILE,
+                                label = "文件",
+                                enabled = !ui.busy,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                filePicker.launch(arrayOf("*/*"))
+                            }
+                            CategorySendTile(
+                                icon = SendCategoryIcon.FOLDER,
+                                label = "文件夹",
+                                enabled = !ui.busy,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                folderPicker.launch(null)
+                            }
+                            CategorySendTile(
+                                icon = SendCategoryIcon.MEDIA,
+                                label = "媒体",
+                                enabled = !ui.busy,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                mediaPicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                                )
+                            }
+                        }
+
+                        // Row 2: 文本 / 剪贴板
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CategorySendTile(
+                                icon = SendCategoryIcon.TEXT,
+                                label = "文本",
+                                enabled = !ui.busy,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                showTextDialog = true
+                            }
+                            CategorySendTile(
+                                icon = SendCategoryIcon.CLIPBOARD,
+                                label = "剪贴板",
+                                enabled = !ui.busy,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                val clip = cm.primaryClip
+                                if (clip == null || clip.itemCount == 0) {
+                                    NearlaneRuntime.setBanner("当前剪贴板为空")
+                                } else {
+                                    val first = clip.getItemAt(0)
+                                    val clipUri = first.uri
+                                    val clipText = first.coerceToText(context)?.toString()?.trim().orEmpty()
+                                    if (clipUri != null) {
+                                        onStageFiles(listOf(clipUri))
+                                    } else if (clipText.isNotEmpty()) {
+                                        onStageText(clipText, true)
+                                    } else {
+                                        NearlaneRuntime.setBanner("当前剪贴板无可用文本或文件")
+                                    }
+                                }
+                            }
+                        }
+
+                        // Staged Selection Queue
+                        if (stagedEntries.isNotEmpty()) {
+                            HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "待发送队列（${stagedEntries.size} 项）",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                TextButton(onClick = onClearStaged) {
+                                    Text("清空", color = Color(0xFF9CA3AF))
+                                }
+                            }
+
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                stagedEntries.forEach { entry ->
+                                    Surface(
+                                        color = CarbonTile,
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            CategoryVectorIcon(kind = entry.icon, tint = SignalVermilionLight, modifier = Modifier.size(18.dp))
+                                            Text(
+                                                text = entry.label,
+                                                modifier = Modifier.weight(1f),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Surface(
+                                                color = SignalVermilion.copy(alpha = 0.22f),
+                                                shape = RoundedCornerShape(99.dp)
+                                            ) {
+                                                Text(
+                                                    text = entry.badge,
+                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = SignalVermilionLight
+                                                )
+                                            }
+                                            TextButton(
+                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                                onClick = { onRemoveStaged(entry.id) }
+                                            ) {
+                                                Text("移除", style = MaterialTheme.typography.labelSmall, color = Color(0xFF9CA3AF))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (manualAddr.isNotBlank()) {
+                                val spki = ui.peers.firstOrNull { it.address == manualAddr.trim() }?.spkiHex
+                                Button(
+                                    enabled = !ui.busy,
+                                    colors = ButtonDefaults.buttonColors(containerColor = SignalVermilion),
+                                    modifier = Modifier.fillMaxWidth(),
+                                    onClick = { onSendStaged(manualAddr.trim(), spki) }
+                                ) {
+                                    Text("发送这 ${stagedEntries.size} 项至 ${manualAddr.trim()}")
+                                }
+                            } else {
+                                Text(
+                                    text = "点击下方任意在线设备的「发送」按钮即可立即发出。",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFF9CA3AF)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5. Discovered Nearby LAN Devices (NsdManager + Rust mDNS)
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -493,7 +1054,7 @@ fun NearlaneAndroidApp(
                         shape = RoundedCornerShape(14.dp)
                     ) {
                         Text(
-                            text = "暂未发现附近设备。请确认手机与 macOS 处于同一 Wi-Fi 局域网（非访客隔离网络），或在下方直接输入 macOS 显示的 IP:端口 发送。",
+                            text = "暂未发现附近设备。请确认手机与目标设备处于同一 Wi-Fi 局域网，或在下方手动输入 IP:端口 发送。",
                             modifier = Modifier.padding(14.dp),
                             style = MaterialTheme.typography.bodySmall,
                             color = Color(0xFF9CA3AF)
@@ -502,9 +1063,15 @@ fun NearlaneAndroidApp(
                 }
             } else {
                 items(ui.peers, key = { it.address }) { peer ->
+                    val isSelected = manualAddr.trim() == peer.address
                     Card(
+                        modifier = Modifier.clickable {
+                            manualAddr = peer.address
+                            NearlaneRuntime.setBanner("已选择目标设备：${peer.name} (${peer.address})")
+                        },
                         colors = CardDefaults.cardColors(containerColor = CarbonCard),
-                        shape = RoundedCornerShape(14.dp)
+                        shape = RoundedCornerShape(14.dp),
+                        border = if (isSelected) BorderStroke(1.5.dp, SignalVermilionLight) else null
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(14.dp),
@@ -525,31 +1092,28 @@ fun NearlaneAndroidApp(
                                 colors = ButtonDefaults.buttonColors(containerColor = SignalVermilion),
                                 onClick = {
                                     manualAddr = peer.address
-                                    if (sharedUris.isNotEmpty()) {
-                                        onSendUris(peer.address, peer.spkiHex, sharedUris.toList())
-                                        onClearSharedUris()
+                                    if (stagedEntries.isNotEmpty()) {
+                                        onSendStaged(peer.address, peer.spkiHex)
                                     } else {
-                                        pendingTargetAddr = peer.address
-                                        pendingTargetSpki = peer.spkiHex
                                         filePicker.launch(arrayOf("*/*"))
                                     }
                                 }
                             ) {
-                                Text(if (sharedUris.isNotEmpty()) "立即发送" else "发送文件")
+                                Text(if (stagedEntries.isNotEmpty()) "发送 (${stagedEntries.size})" else "发文件")
                             }
                         }
                     }
                 }
             }
 
-            // 4. Direct IP:Port Send (Files + Text)
+            // 6. Direct IP:Port Input
             item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = CarbonCard),
                     shape = RoundedCornerShape(16.dp)
                 ) {
                     Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("直连发送（IP:端口）", style = MaterialTheme.typography.titleSmall, color = SignalVermilionLight)
+                        Text("手动目标地址（IP:端口）", style = MaterialTheme.typography.titleSmall)
                         OutlinedTextField(
                             value = manualAddr,
                             onValueChange = { manualAddr = it },
@@ -557,43 +1121,11 @@ fun NearlaneAndroidApp(
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                enabled = !ui.busy && manualAddr.isNotBlank(),
-                                colors = ButtonDefaults.buttonColors(containerColor = SignalVermilion),
-                                onClick = {
-                                    pendingTargetAddr = manualAddr
-                                    pendingTargetSpki = null
-                                    filePicker.launch(arrayOf("*/*"))
-                                }
-                            ) {
-                                Text("选择文件发送")
-                            }
-                            if (ui.busy) {
-                                CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
-                            }
-                        }
-                        OutlinedTextField(
-                            value = quickText,
-                            onValueChange = { quickText = it },
-                            label = { Text("发送快捷文本…") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedButton(
-                            enabled = !ui.busy && manualAddr.isNotBlank() && quickText.isNotBlank(),
-                            onClick = {
-                                onSendText(manualAddr, null, quickText)
-                                quickText = ""
-                            }
-                        ) {
-                            Text("发送文本")
-                        }
                     }
                 }
             }
 
-            // 5. Fleet Pairing Card
+            // 7. Fleet Pairing Card
             item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = CarbonCard),
@@ -643,7 +1175,7 @@ fun NearlaneAndroidApp(
                 }
             }
 
-            // 6. About & Manual Update Check Card
+            // 8. About & Manual Update Check Card
             item {
                 val upd = ui.updateInfo
                 Card(

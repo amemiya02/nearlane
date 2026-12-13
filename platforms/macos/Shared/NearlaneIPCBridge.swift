@@ -165,6 +165,15 @@ public struct HistoryRecordDTO: Decodable, Identifiable, Sendable {
     public let dest_path: String?
 }
 
+public struct ReceivedTextDTO: Decodable, Identifiable, Sendable {
+    public var id: String { transfer_id_hex }
+    public let transfer_id_hex: String
+    public let peer_name: String
+    public let kind: String
+    public let text: String
+    public let timestamp_ms: Int64
+}
+
 public struct LocalInterfaceDTO: Decodable, Identifiable, Sendable {
     public var id: String { "\(name)-\(ip)" }
     public let name: String

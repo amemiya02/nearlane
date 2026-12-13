@@ -29,6 +29,19 @@ char *nearlane_mobile_send_files(
     const char *paths_json
 );
 
+char *nearlane_mobile_send_text(
+    const MobileNodeHandle *handle,
+    const char *target_addr,
+    const char *fleet_spki_hex,
+    const char *text,
+    bool is_clipboard
+);
+
+void nearlane_mobile_dismiss_text(
+    const MobileNodeHandle *handle,
+    const char *transfer_id_hex
+);
+
 void nearlane_mobile_free_string(char *ptr);
 
 #ifdef __cplusplus

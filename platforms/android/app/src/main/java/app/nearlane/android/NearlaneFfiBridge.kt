@@ -4,6 +4,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -36,6 +37,14 @@ data class GuestOfferUiModel(
     val hasExecutable: Boolean
 )
 
+data class ReceivedTextUiModel(
+    val transferIdHex: String,
+    val peerName: String,
+    val kind: String,
+    val text: String,
+    val timestampMs: Long
+)
+
 data class UpdateInfoUi(
     val checking: Boolean = false,
     val checked: Boolean = false,
@@ -58,6 +67,7 @@ data class NearlaneUiState(
     val receiveDir: String = "",
     val peers: List<PeerUiModel> = emptyList(),
     val guestOffers: List<GuestOfferUiModel> = emptyList(),
+    val recentTexts: List<ReceivedTextUiModel> = emptyList(),
     val fleetCount: Int = 1,
     val pairingUri: String = "",
     val statusBanner: String? = null,
@@ -118,8 +128,15 @@ object NearlaneFfiBridge {
         handle: Long,
         targetAddr: String,
         fleetSpkiHex: String?,
-        text: String
+        text: String,
+        isClipboard: Boolean
     ): String
+
+    @JvmStatic
+    external fun nativeDismissText(
+        handle: Long,
+        transferIdHex: String
+    )
 
     fun detachFdOrNull(resolver: ContentResolver, uri: Uri): Int? {
         val pfd: ParcelFileDescriptor = resolver.openFileDescriptor(uri, "r") ?: return null
@@ -395,6 +412,21 @@ object NearlaneRuntime {
             )
         }
 
+        val recentTexts = mutableListOf<ReceivedTextUiModel>()
+        val rawTexts = obj.optJSONArray("recent_texts") ?: JSONArray()
+        for (i in 0 until rawTexts.length()) {
+            val t = rawTexts.optJSONObject(i) ?: continue
+            recentTexts.add(
+                ReceivedTextUiModel(
+                    transferIdHex = t.optString("transfer_id_hex"),
+                    peerName = t.optString("peer_name", "Peer"),
+                    kind = t.optString("kind", "text"),
+                    text = t.optString("text", ""),
+                    timestampMs = t.optLong("timestamp_ms", 0L)
+                )
+            )
+        }
+
         // Prefer IPv4 reported by Rust interfaces if available
         var detectedIp = localIp
         if (detectedIp.isEmpty()) {
@@ -421,34 +453,151 @@ object NearlaneRuntime {
                 receiveDir = obj.optString("receive_dir", ""),
                 fleetCount = obj.optInt("fleet_count", 1),
                 peers = mergedByKey.values.toList(),
-                guestOffers = offers
+                guestOffers = offers,
+                recentTexts = recentTexts
             )
         }
     }
 
     /**
-     * Materialize Android ContentProvider URIs into a clean temporary directory preserving filenames
+     * Materialize Android ContentProvider file/media URIs and DocumentTree folder URIs into
+     * a temporary staging directory preserving filenames and full nested folder structure
      * so `nearlane-core` can stream them via QUIC mTLS 1.3 and clean them up immediately after.
      */
-    fun stageUrisToTempPaths(context: Context, uris: List<Uri>): Pair<File, List<String>> {
+    fun stageUrisToTempPaths(
+        context: Context,
+        fileUris: List<Uri>,
+        folderTreeUris: List<Uri> = emptyList()
+    ): Pair<File, List<String>> {
         val dir = File(context.cacheDir, "nearlane-send-${System.currentTimeMillis()}")
         dir.mkdirs()
         val paths = mutableListOf<String>()
         val resolver = context.contentResolver
-        for ((idx, uri) in uris.withIndex()) {
+        for ((idx, uri) in fileUris.withIndex()) {
             val displayName = queryDisplayName(resolver, uri) ?: "file_$idx"
-            val safeName = displayName.replace(Regex("[/\\\\:*?\"<>|]"), "_")
-            val outFile = File(dir, safeName)
-            resolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(outFile).use { output ->
-                    input.copyTo(output, bufferSize = 64 * 1024)
+            val safeName = sanitizeFilename(displayName, "file_$idx")
+            val outFile = uniqueFile(dir, safeName)
+            runCatching {
+                resolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(outFile).use { output ->
+                        input.copyTo(output, bufferSize = 64 * 1024)
+                    }
                 }
             }
             if (outFile.exists()) {
                 paths.add(outFile.absolutePath)
             }
         }
+        for ((idx, treeUri) in folderTreeUris.withIndex()) {
+            val stagedFolder = stageDocumentTree(resolver, treeUri, dir, idx)
+            if (stagedFolder != null && stagedFolder.exists()) {
+                paths.add(stagedFolder.absolutePath)
+            }
+        }
         return dir to paths
+    }
+
+    fun resolveDisplayName(context: Context, uri: Uri, isTree: Boolean = false): String {
+        val resolver = context.contentResolver
+        if (isTree) {
+            return runCatching {
+                val rootId = DocumentsContract.getTreeDocumentId(uri)
+                val docUri = DocumentsContract.buildDocumentUriUsingTree(uri, rootId)
+                resolver.query(docUri, arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                } ?: rootId.substringAfterLast(':').substringAfterLast('/')
+            }.getOrNull()?.ifBlank { null } ?: "folder"
+        }
+        return queryDisplayName(resolver, uri)?.ifBlank { null } ?: "file"
+    }
+
+    private fun stageDocumentTree(
+        resolver: ContentResolver,
+        treeUri: Uri,
+        parentDir: File,
+        fallbackIndex: Int
+    ): File? {
+        return runCatching {
+            val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+            val rawRootName = resolver.query(
+                rootDocUri,
+                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            } ?: rootDocId.substringAfterLast(':').substringAfterLast('/')
+            val safeRoot = sanitizeFilename(rawRootName, "folder_$fallbackIndex")
+            val destRoot = uniqueFile(parentDir, safeRoot)
+            destRoot.mkdirs()
+            copyDocumentChildren(resolver, treeUri, rootDocId, destRoot, depth = 0)
+            destRoot
+        }.getOrNull()
+    }
+
+    private fun copyDocumentChildren(
+        resolver: ContentResolver,
+        treeUri: Uri,
+        parentDocId: String,
+        destDir: File,
+        depth: Int
+    ) {
+        if (depth > 32) return
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        )
+        resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            var counter = 0
+            while (cursor.moveToNext()) {
+                val childId = if (idCol >= 0) cursor.getString(idCol) else continue
+                val childName = if (nameCol >= 0) cursor.getString(nameCol) else null
+                val mime = if (mimeCol >= 0) cursor.getString(mimeCol) else ""
+                val safeName = sanitizeFilename(childName ?: "item_$counter", "item_$counter")
+                counter++
+                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    val subDir = File(destDir, safeName)
+                    subDir.mkdirs()
+                    copyDocumentChildren(resolver, treeUri, childId, subDir, depth + 1)
+                } else {
+                    val childDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                    val outFile = uniqueFile(destDir, safeName)
+                    runCatching {
+                        resolver.openInputStream(childDocUri)?.use { input ->
+                            FileOutputStream(outFile).use { output ->
+                                input.copyTo(output, bufferSize = 64 * 1024)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun sanitizeFilename(raw: String, fallback: String): String {
+        val cleaned = raw.trim().replace(Regex("[/\\\\:*?\"<>|]"), "_")
+        return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") fallback else cleaned
+    }
+
+    private fun uniqueFile(dir: File, name: String): File {
+        var candidate = File(dir, name)
+        if (!candidate.exists()) return candidate
+        val dot = name.lastIndexOf('.')
+        val stem = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        var i = 1
+        while (candidate.exists()) {
+            candidate = File(dir, "${stem}_$i$ext")
+            i++
+        }
+        return candidate
     }
 
     private fun queryDisplayName(resolver: ContentResolver, uri: Uri): String? {
