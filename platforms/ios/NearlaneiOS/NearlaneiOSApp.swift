@@ -295,6 +295,16 @@ struct NearlaneiOSRootView: View {
                         Label(String(localized: "doctor-action-open-permission"), systemImage: "stethoscope")
                     }
                 }
+
+                Section(String(localized: "action-check-updates")) {
+                    Button {
+                        if let url = URL(string: "https://github.com/amemiya02/nearlane/releases/latest") {
+                            UIApplication.shared.open(url)
+                        }
+                    } label: {
+                        Label(String(localized: "action-check-updates"), systemImage: "arrow.down.circle")
+                    }
+                }
             }
             .navigationTitle(String(localized: "app-name"))
         }

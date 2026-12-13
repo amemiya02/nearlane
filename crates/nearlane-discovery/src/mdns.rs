@@ -335,6 +335,24 @@ pub fn parse_mdns_response(
     if ips.is_empty() && crate::is_local_or_private_ip(src_ip) {
         ips.push(src_ip);
     }
+    // Prefer IPv4 over global/ULA IPv6, and deprioritize unscoped fe80:: link-local IPv6
+    ips.sort_by_key(|ip| match ip {
+        IpAddr::V4(_) => 0u8,
+        IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80 => 2u8,
+        IpAddr::V6(_) => 1u8,
+    });
+    ips.dedup();
+    // Drop unscoped fe80:: link-local IPv6 when a directly dialable IPv4/ULA address is present
+    let has_non_link_local = ips.iter().any(|ip| match ip {
+        IpAddr::V4(_) => true,
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) != 0xfe80,
+    });
+    if has_non_link_local {
+        ips.retain(|ip| match ip {
+            IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) != 0xfe80,
+            IpAddr::V4(_) => true,
+        });
+    }
     let addresses: Vec<SocketAddr> = ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect();
     if addresses.is_empty() {
         return Ok(None);
@@ -579,9 +597,87 @@ impl MdnsService {
                                     parse_mdns_response(&buf[..n], src.ip(), &r, now_secs)
                                 };
                                 match parsed {
-                                    Ok(Some(peer)) if !peer.instance_id.eq_ignore_ascii_case(&self_instance_fqdn) => {
-                                        debug!(instance = %peer.instance_id, fleet = peer.is_fleet_hint, "discovered peer via mDNS");
-                                        peers_bg.write().insert(peer.instance_id.clone(), peer);
+                                    Ok(Some(peer)) => {
+                                        // 1) Never discover ourselves (even if OS NsdManager/Bonjour advertises a secondary alias)
+                                        let cfg_now = config.read().clone();
+                                        let local_ips: Vec<IpAddr> = crate::eligible_interfaces(crate::InterfaceFilter {
+                                            allow_vpn: true,
+                                            allow_vm: true,
+                                            include_loopback: true,
+                                        })
+                                        .into_iter()
+                                        .map(|i| i.ip)
+                                        .collect();
+                                        let my_gid = guest_mgr.current().device_id().short_display();
+                                        let is_self_instance = peer.instance_id.eq_ignore_ascii_case(&self_instance_fqdn);
+                                        let is_self_gid = peer.guest_id_hex.as_deref() == Some(my_gid.as_str());
+                                        let is_self_addr = peer.addresses.iter().any(|a| {
+                                            a.port() == cfg_now.quic_port
+                                                && (local_ips.contains(&a.ip()) || a.ip().is_loopback())
+                                        });
+                                        if is_self_instance || is_self_gid || is_self_addr {
+                                            continue;
+                                        }
+
+                                        // 2) Deduplicate same physical device advertised via both Rust mDNS & OS NsdManager/Bonjour
+                                        let peer_port = peer.addresses.first().map(|a| a.port()).unwrap_or(0);
+                                        let dedup_key = if let Some(ref name) = peer.device_name {
+                                            format!("name:{}:{peer_port}", name.to_ascii_lowercase())
+                                        } else if let Some(ref gid) = peer.guest_id_hex {
+                                            format!("gid:{gid}")
+                                        } else {
+                                            peer.instance_id.to_ascii_lowercase()
+                                        };
+
+                                        debug!(instance = %peer.instance_id, key = %dedup_key, fleet = peer.is_fleet_hint, "discovered peer via mDNS");
+                                        let mut map = peers_bg.write();
+                                        let matched_key = if map.contains_key(&dedup_key) {
+                                            Some(dedup_key.clone())
+                                        } else {
+                                            map.iter()
+                                                .find(|(_, ex)| {
+                                                    let same_gid = peer.guest_id_hex.is_some()
+                                                        && ex.guest_id_hex == peer.guest_id_hex;
+                                                    let same_name_port = peer.device_name.is_some()
+                                                        && ex.device_name.as_deref().map(str::to_ascii_lowercase)
+                                                            == peer.device_name.as_deref().map(str::to_ascii_lowercase)
+                                                        && ex.addresses.first().map(|a| a.port()) == Some(peer_port);
+                                                    same_gid || same_name_port
+                                                })
+                                                .map(|(k, _)| k.clone())
+                                        };
+                                        if let Some(existing) = matched_key.and_then(|k| map.get_mut(&k)) {
+                                            existing.last_seen_ms = peer.last_seen_ms;
+                                            if existing.device_name.is_none() {
+                                                existing.device_name = peer.device_name;
+                                            }
+                                            if peer.is_fleet_hint {
+                                                existing.is_fleet_hint = true;
+                                            }
+                                            for addr in peer.addresses {
+                                                if !existing.addresses.contains(&addr) {
+                                                    existing.addresses.push(addr);
+                                                }
+                                            }
+                                            // Always keep dialable IPv4 first and strip unscoped fe80:: when IPv4 exists
+                                            existing.addresses.sort_by_key(|a| match a.ip() {
+                                                IpAddr::V4(_) => 0u8,
+                                                IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80 => 2u8,
+                                                IpAddr::V6(_) => 1u8,
+                                            });
+                                            let has_v4_or_ula = existing.addresses.iter().any(|a| match a.ip() {
+                                                IpAddr::V4(_) => true,
+                                                IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) != 0xfe80,
+                                            });
+                                            if has_v4_or_ula {
+                                                existing.addresses.retain(|a| match a.ip() {
+                                                    IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) != 0xfe80,
+                                                    IpAddr::V4(_) => true,
+                                                });
+                                            }
+                                        } else {
+                                            map.insert(dedup_key, peer);
+                                        }
                                     }
                                     Err(e) => trace!("ignoring malformed mDNS packet: {e}"),
                                     _ => {}

@@ -36,8 +36,6 @@ class NearlaneTransferService : Service() {
     private var multicastLock: WifiManager.MulticastLock? = null
     private var nsdManager: NsdManager? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
-    private var registrationListener: NsdManager.RegistrationListener? = null
-    private var registeredServiceName: String? = null
     private var poller: ScheduledExecutorService? = null
 
     override fun onCreate() {
@@ -111,33 +109,9 @@ class NearlaneTransferService : Service() {
         val mgr = getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
         nsdManager = mgr
 
-        val st = NearlaneRuntime.state.value
-        val listenPort = if (st.listenPort > 0) st.listenPort else 53318
-        val deviceName = st.deviceName.ifBlank { Build.MODEL ?: "Android" }
-
-        // 1) Advertise this Android device over OS NsdManager so macOS/iOS/Windows/Linux see it immediately
-        val regInfo = NsdServiceInfo().apply {
-            serviceName = "nl-android-${(Build.MODEL ?: "device").filter { it.isLetterOrDigit() }.take(12)}"
-            serviceType = SERVICE_TYPE
-            port = listenPort
-            setAttribute("v", "1")
-            setAttribute("mode", "e")
-            setAttribute("name", deviceName)
-        }
-        val regListener = object : NsdManager.RegistrationListener {
-            override fun onServiceRegistered(info: NsdServiceInfo?) {
-                registeredServiceName = info?.serviceName
-            }
-            override fun onRegistrationFailed(info: NsdServiceInfo?, errorCode: Int) {}
-            override fun onServiceUnregistered(info: NsdServiceInfo?) {}
-            override fun onUnregistrationFailed(info: NsdServiceInfo?, errorCode: Int) {}
-        }
-        registrationListener = regListener
-        runCatching {
-            mgr.registerService(regInfo, NsdManager.PROTOCOL_DNS_SD, regListener)
-        }
-
-        // 2) Discover nearby Nearlane devices via OS NsdManager + resolve IP/port/TXT
+        // Advertisement is handled solely by Rust MdnsService (respects Everyone / FleetOnly / Stealth
+        // and avoids duplicate IPv4 + link-local IPv6 NSD entries for the same phone).
+        // Keep NsdManager as a read-only OS discovery listener alongside Rust mDNS.
         val discListener = object : NsdManager.DiscoveryListener {
             override fun onStartDiscoveryFailed(serviceType: String?, errorCode: Int) {}
             override fun onStopDiscoveryFailed(serviceType: String?, errorCode: Int) {}
@@ -146,7 +120,10 @@ class NearlaneTransferService : Service() {
 
             override fun onServiceFound(serviceInfo: NsdServiceInfo?) {
                 val info = serviceInfo ?: return
-                if (info.serviceName == registeredServiceName) return
+                val devId = NearlaneRuntime.state.value.deviceId
+                if (devId.length >= 8 && info.serviceName.startsWith("nl-${devId.take(8)}", ignoreCase = true)) {
+                    return
+                }
                 resolveNsdService(mgr, info)
             }
 
@@ -167,7 +144,6 @@ class NearlaneTransferService : Service() {
             override fun onResolveFailed(serviceInfo: NsdServiceInfo?, errorCode: Int) {}
             override fun onServiceResolved(resolved: NsdServiceInfo?) {
                 val r = resolved ?: return
-                if (r.serviceName == registeredServiceName) return
                 val hostAddr = pickBestAddress(r) ?: return
                 val port = r.port
                 if (port <= 0) return
@@ -199,10 +175,13 @@ class NearlaneTransferService : Service() {
             val addrs = info.hostAddresses
             val v4 = addrs.filterIsInstance<Inet4Address>().firstOrNull { !it.isLoopbackAddress }
             if (v4 != null) return v4.hostAddress
-            val any = addrs.firstOrNull { !it.isLoopbackAddress }
-            if (any != null) return any.hostAddress
+            val nonLinkLocal = addrs.firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress }
+            if (nonLinkLocal != null) return nonLinkLocal.hostAddress
+            return null
         }
-        return info.host?.hostAddress
+        val h = info.host ?: return null
+        if (h.isLoopbackAddress || h.isLinkLocalAddress) return null
+        return h.hostAddress
     }
 
     private fun createNotificationChannel() {
@@ -228,7 +207,6 @@ class NearlaneTransferService : Service() {
         poller?.shutdownNow()
         poller = null
         discoveryListener?.let { l -> runCatching { nsdManager?.stopServiceDiscovery(l) } }
-        registrationListener?.let { l -> runCatching { nsdManager?.unregisterService(l) } }
         NearlaneRuntime.clearNsdPeers()
         val handle = NearlaneRuntime.nativeHandle
         if (handle != 0L) {

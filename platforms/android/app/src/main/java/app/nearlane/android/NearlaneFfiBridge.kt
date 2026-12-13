@@ -36,10 +36,22 @@ data class GuestOfferUiModel(
     val hasExecutable: Boolean
 )
 
+data class UpdateInfoUi(
+    val checking: Boolean = false,
+    val checked: Boolean = false,
+    val hasUpdate: Boolean = false,
+    val currentVersion: String = "0.1.0",
+    val latestVersion: String = "",
+    val releaseUrl: String = "https://github.com/amemiya02/nearlane/releases/latest",
+    val downloadUrl: String = "",
+    val message: String = ""
+)
+
 data class NearlaneUiState(
     val running: Boolean = false,
     val nativeLoaded: Boolean = false,
     val deviceName: String = "",
+    val deviceId: String = "",
     val listenPort: Int = 53318,
     val localIp: String = "",
     val visibility: String = "Everyone",
@@ -49,7 +61,8 @@ data class NearlaneUiState(
     val fleetCount: Int = 1,
     val pairingUri: String = "",
     val statusBanner: String? = null,
-    val busy: Boolean = false
+    val busy: Boolean = false,
+    val updateInfo: UpdateInfoUi = UpdateInfoUi()
 )
 
 /**
@@ -170,11 +183,130 @@ object NearlaneRuntime {
         }.getOrDefault("")
     }
 
+    fun localAllIps(): Set<String> {
+        return runCatching {
+            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                .flatMap { it.inetAddresses.toList() }
+                .mapNotNull { it.hostAddress?.substringBefore('%')?.lowercase() }
+                .toSet()
+        }.getOrDefault(emptySet())
+    }
+
+    private fun extractHostPort(addr: String): Pair<String, Int> {
+        val trimmed = addr.trim()
+        if (trimmed.startsWith("[")) {
+            val close = trimmed.indexOf(']')
+            if (close > 1) {
+                val host = trimmed.substring(1, close).substringBefore('%').lowercase()
+                val port = trimmed.substring(close + 1).removePrefix(":").toIntOrNull() ?: 0
+                return host to port
+            }
+        }
+        val idx = trimmed.lastIndexOf(':')
+        return if (idx > 0) {
+            trimmed.substring(0, idx).lowercase() to (trimmed.substring(idx + 1).toIntOrNull() ?: 0)
+        } else {
+            trimmed.lowercase() to 0
+        }
+    }
+
+    private fun isLinkLocalV6(host: String): Boolean {
+        val h = host.lowercase()
+        return h.startsWith("fe80:") || h.startsWith("fe9") || h.startsWith("fea") || h.startsWith("feb")
+    }
+
+    fun checkForUpdatesManual(currentVersion: String) {
+        _state.update {
+            it.copy(
+                updateInfo = it.updateInfo.copy(
+                    checking = true,
+                    currentVersion = currentVersion,
+                    message = "正在检查 GitHub 最新版本…"
+                )
+            )
+        }
+        runCatching {
+            val url = java.net.URL("https://api.github.com/repos/amemiya02/nearlane/releases/latest")
+            val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10000
+                readTimeout = 10000
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("User-Agent", "Nearlane-Android/$currentVersion")
+            }
+            val code = conn.responseCode
+            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader()?.use { it.readText() }.orEmpty()
+            conn.disconnect()
+            if (code !in 200..299) {
+                throw IllegalStateException("HTTP $code")
+            }
+            val json = JSONObject(body)
+            val tag = json.optString("tag_name", "").removePrefix("v").trim()
+            val htmlUrl = json.optString("html_url", "https://github.com/amemiya02/nearlane/releases/latest")
+            var apkUrl = ""
+            val assets = json.optJSONArray("assets") ?: JSONArray()
+            for (i in 0 until assets.length()) {
+                val a = assets.optJSONObject(i) ?: continue
+                val n = a.optString("name")
+                if (n.endsWith(".apk", ignoreCase = true)) {
+                    apkUrl = a.optString("browser_download_url", "")
+                    break
+                }
+            }
+            val newer = compareSemver(tag, currentVersion) > 0
+            _state.update {
+                it.copy(
+                    updateInfo = UpdateInfoUi(
+                        checking = false,
+                        checked = true,
+                        hasUpdate = newer,
+                        currentVersion = currentVersion,
+                        latestVersion = tag.ifEmpty { currentVersion },
+                        releaseUrl = htmlUrl,
+                        downloadUrl = apkUrl.ifEmpty { htmlUrl },
+                        message = if (newer) "发现新版本 v$tag（当前 v$currentVersion）" else "当前已是最新版本（v$currentVersion）"
+                    )
+                )
+            }
+        }.onFailure { err ->
+            _state.update {
+                it.copy(
+                    updateInfo = it.updateInfo.copy(
+                        checking = false,
+                        checked = true,
+                        hasUpdate = false,
+                        currentVersion = currentVersion,
+                        message = "检查更新失败：${err.message ?: "网络不可达"}"
+                    )
+                )
+            }
+        }
+    }
+
+    private fun compareSemver(a: String, b: String): Int {
+        val pa = a.removePrefix("v").split('.').map { it.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
+        val pb = b.removePrefix("v").split('.').map { it.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
+        val n = maxOf(pa.size, pb.size)
+        for (i in 0 until n) {
+            val va = pa.getOrElse(i) { 0 }
+            val vb = pb.getOrElse(i) { 0 }
+            if (va != vb) return va.compareTo(vb)
+        }
+        return 0
+    }
+
     fun refreshFromEngine() {
         val handle = nativeHandle
         val localIp = localLanIpv4()
+        val allLocalIps = localAllIps()
         if (handle == 0L || !NearlaneFfiBridge.isLoaded) {
-            val onlyNsd = nsdPeers.values.sortedBy { it.name }
+            val onlyNsd = nsdPeers.values
+                .filter {
+                    val (h, _) = extractHostPort(it.address)
+                    h !in allLocalIps && !isLinkLocalV6(h)
+                }
+                .sortedBy { it.name }
             _state.update {
                 it.copy(
                     running = false,
@@ -190,32 +322,58 @@ object NearlaneRuntime {
         val obj = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
         val running = obj.optBoolean("running", false)
         val port = obj.optInt("listen_port", 53318)
-        val selfAddr = if (localIp.isNotEmpty()) "$localIp:$port" else ""
+        val deviceId = obj.optString("device_id", "")
+        val selfInstancePrefix = if (deviceId.length >= 8) "nl-${deviceId.take(8)}" else ""
 
-        // Merge Rust mDNS peers + Android NsdManager peers deduplicated by address
-        val mergedByAddr = LinkedHashMap<String, PeerUiModel>()
+        // Merge Rust mDNS peers + Android NsdManager peers deduplicated by device (preferring IPv4)
+        val mergedByKey = LinkedHashMap<String, PeerUiModel>()
+
+        fun considerPeer(peer: PeerUiModel) {
+            val (host, pPort) = extractHostPort(peer.address)
+            if (host.isEmpty() || pPort <= 0) return
+            // Strictly filter out self across ALL local IPv4/IPv6 addresses & self instance ID
+            if (pPort == port && (host in allLocalIps || host == "127.0.0.1" || host == "::1")) return
+            if (selfInstancePrefix.isNotEmpty() && peer.id.lowercase().startsWith(selfInstancePrefix.lowercase())) return
+            if (isLinkLocalV6(host)) return
+
+            val key = "${peer.name.trim().lowercase()}:$pPort"
+            val existing = mergedByKey[key]
+            if (existing == null) {
+                mergedByKey[key] = peer
+            } else {
+                val existingIsV4 = !existing.address.startsWith("[")
+                val newIsV4 = !peer.address.startsWith("[")
+                if (!existingIsV4 && newIsV4) {
+                    mergedByKey[key] = peer
+                }
+            }
+        }
 
         val rustPeers = obj.optJSONArray("peers") ?: JSONArray()
         for (i in 0 until rustPeers.length()) {
             val p = rustPeers.optJSONObject(i) ?: continue
             val addrs = p.optJSONArray("addresses") ?: JSONArray()
-            val addr = if (addrs.length() > 0) addrs.optString(0) else ""
-            if (addr.isEmpty() || addr == selfAddr) continue
+            val addr = (0 until addrs.length())
+                .map { addrs.optString(it) }
+                .firstOrNull { !it.startsWith("[fe80:", ignoreCase = true) }
+                ?: addrs.optString(0)
+            if (addr.isEmpty()) continue
             val name = p.optString("device_name").ifBlank { p.optString("instance_id", "Nearlane") }
             val spki = p.optString("known_spki_hash").ifBlank { null }
-            mergedByAddr[addr] = PeerUiModel(
-                id = p.optString("instance_id", addr),
-                name = name,
-                address = addr,
-                isFleet = p.optBoolean("is_fleet_hint", false),
-                spkiHex = spki,
-                source = "mDNS"
+            considerPeer(
+                PeerUiModel(
+                    id = p.optString("instance_id", addr),
+                    name = name,
+                    address = addr,
+                    isFleet = p.optBoolean("is_fleet_hint", false),
+                    spkiHex = spki,
+                    source = "mDNS"
+                )
             )
         }
 
         for (np in nsdPeers.values) {
-            if (np.address.isEmpty() || np.address == selfAddr) continue
-            mergedByAddr.putIfAbsent(np.address, np)
+            considerPeer(np)
         }
 
         val offers = mutableListOf<GuestOfferUiModel>()
@@ -256,12 +414,13 @@ object NearlaneRuntime {
                 running = running,
                 nativeLoaded = true,
                 deviceName = obj.optString("device_name", android.os.Build.MODEL ?: "Android"),
+                deviceId = deviceId,
                 listenPort = port,
                 localIp = detectedIp,
                 visibility = obj.optString("visibility", "Everyone"),
                 receiveDir = obj.optString("receive_dir", ""),
                 fleetCount = obj.optInt("fleet_count", 1),
-                peers = mergedByAddr.values.toList(),
+                peers = mergedByKey.values.toList(),
                 guestOffers = offers
             )
         }

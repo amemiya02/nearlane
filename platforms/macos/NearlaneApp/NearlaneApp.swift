@@ -232,6 +232,15 @@ final class NearlaneViewModel: ObservableObject {
     @Published var isStartingDaemon: Bool = false
     @Published var isSending: Bool = false
     @Published var launchAtLogin: Bool = false
+    @Published var isCheckingUpdate: Bool = false
+    @Published var updateStatusText: String?
+    @Published var updateHasNewer: Bool = false
+    @Published var updateDownloadURL: URL?
+    @Published var updateReleaseURL: URL = URL(string: "https://github.com/amemiya02/nearlane/releases/latest")!
+
+    var currentAppVersion: String {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? status?.version ?? "0.1.0"
+    }
 
     private let ipc = NearlaneIPCClient.shared
     private var managedDaemon: Process?
@@ -663,6 +672,74 @@ final class NearlaneViewModel: ObservableObject {
             )
         }
     }
+
+    /// Manual user-triggered GitHub Releases check (zero automatic background calls).
+    func checkForUpdatesManual() {
+        guard !isCheckingUpdate else { return }
+        isCheckingUpdate = true
+        updateHasNewer = false
+        updateDownloadURL = nil
+        updateStatusText = tr("Checking GitHub Releases…", "正在检查 GitHub 最新版本…")
+        let current = currentAppVersion
+
+        Task {
+            do {
+                guard let url = URL(string: "https://api.github.com/repos/amemiya02/nearlane/releases/latest") else {
+                    throw URLError(.badURL)
+                }
+                var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+                req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+                req.setValue("Nearlane-macOS/\(current)", forHTTPHeaderField: "User-Agent")
+
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    throw NSError(domain: "app.nearlane.updater", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"])
+                }
+                struct GHAsset: Decodable { let name: String; let browser_download_url: String }
+                struct GHRelease: Decodable { let tag_name: String; let html_url: String; let assets: [GHAsset] }
+                let rel = try JSONDecoder().decode(GHRelease.self, from: data)
+                let latest = rel.tag_name.hasPrefix("v") ? String(rel.tag_name.dropFirst()) : rel.tag_name
+                if let html = URL(string: rel.html_url) {
+                    self.updateReleaseURL = html
+                }
+                if let dmg = rel.assets.first(where: { $0.name.lowercased().hasSuffix(".dmg") }),
+                   let durl = URL(string: dmg.browser_download_url) {
+                    self.updateDownloadURL = durl
+                }
+                let newer = Self.compareSemver(latest, current) > 0
+                self.isCheckingUpdate = false
+                self.updateHasNewer = newer
+                if newer {
+                    let msg = tr("New version v\(latest) available (current v\(current)).", "发现新版本 v\(latest)（当前 v\(current)）。")
+                    self.updateStatusText = msg
+                    self.setBanner(msg, kind: .success)
+                } else {
+                    let msg = tr("You're up to date (v\(current)).", "当前已是最新版本（v\(current)）。")
+                    self.updateStatusText = msg
+                    self.setBanner(msg, kind: .info)
+                }
+            } catch {
+                self.isCheckingUpdate = false
+                let msg = tr("Update check failed: \(error.localizedDescription)", "检查更新失败：\(error.localizedDescription)")
+                self.updateStatusText = msg
+                self.setBanner(msg, kind: .error)
+            }
+        }
+    }
+
+    private static func compareSemver(_ a: String, _ b: String) -> Int {
+        func parts(_ s: String) -> [Int] {
+            let clean = s.hasPrefix("v") ? String(s.dropFirst()) : s
+            return clean.split(separator: ".").map { Int($0.prefix(while: \.isNumber)) ?? 0 }
+        }
+        let pa = parts(a), pb = parts(b)
+        for i in 0..<max(pa.count, pb.count) {
+            let va = i < pa.count ? pa[i] : 0
+            let vb = i < pb.count ? pb[i] : 0
+            if va != vb { return va < vb ? -1 : 1 }
+        }
+        return 0
+    }
 }
 
 // MARK: - Main Dashboard Shell
@@ -821,7 +898,7 @@ struct DevicesView: View {
                         if let st = model.status {
                             HStack(spacing: 5) {
                                 Circle().fill(.green).frame(width: 7, height: 7)
-                                Text("UDP \(st.listen_port) · TLS 1.3 mTLS")
+                                Text("UDP \(String(st.listen_port)) · TLS 1.3 mTLS")
                                     .font(.caption.monospaced())
                             }
                             .padding(.horizontal, 8)
@@ -1447,8 +1524,41 @@ struct SettingsView: View {
             }
 
             Section(tr("Updates", "更新")) {
-                Button(tr("Check for Updates", "检查更新")) {
-                    model.setBanner(tr("Nearlane never phones home automatically. Visit GitHub Releases to check for updates.", "Nearlane 默认零公网连接；如需检查更新可前往 GitHub Releases 页面。"), kind: .info)
+                HStack {
+                    Text(tr("Current Version", "当前版本"))
+                    Spacer()
+                    Text("v\(model.currentAppVersion)")
+                        .font(.body.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+                if let msg = model.updateStatusText {
+                    Text(msg)
+                        .font(.caption)
+                        .foregroundStyle(model.updateHasNewer ? Color.nearlaneVermilion : .secondary)
+                }
+                HStack(spacing: 10) {
+                    Button {
+                        model.checkForUpdatesManual()
+                    } label: {
+                        HStack(spacing: 6) {
+                            if model.isCheckingUpdate {
+                                ProgressView().controlSize(.small)
+                            }
+                            Text(model.isCheckingUpdate ? tr("Checking…", "正在检查…") : tr("Check for Updates", "检查更新"))
+                        }
+                    }
+                    .disabled(model.isCheckingUpdate)
+
+                    if model.updateHasNewer, let dmgURL = model.updateDownloadURL {
+                        Button(tr("Download Update (.dmg)", "下载新版本 (.dmg)")) {
+                            NSWorkspace.shared.open(dmgURL)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+
+                    Button(tr("Open GitHub Releases", "打开 Releases 页面")) {
+                        NSWorkspace.shared.open(model.updateReleaseURL)
+                    }
                 }
             }
         }

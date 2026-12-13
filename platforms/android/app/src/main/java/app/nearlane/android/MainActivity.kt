@@ -124,6 +124,17 @@ class MainActivity : ComponentActivity() {
                     onRefresh = {
                         ensureServiceStarted()
                         ioExecutor.execute { NearlaneRuntime.refreshFromEngine() }
+                    },
+                    onCheckUpdates = {
+                        val ver = runCatching {
+                            packageManager.getPackageInfo(packageName, 0).versionName ?: "0.1.0"
+                        }.getOrDefault("0.1.0")
+                        ioExecutor.execute { NearlaneRuntime.checkForUpdatesManual(ver) }
+                    },
+                    onOpenUrl = { url ->
+                        runCatching {
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                        }
                     }
                 )
             }
@@ -253,7 +264,9 @@ fun NearlaneAndroidApp(
     onRespondGuest: (String, Boolean, Boolean) -> Unit,
     onOpenPairing: () -> Unit,
     onJoinPairing: (String) -> Unit,
-    onRefresh: () -> Unit
+    onRefresh: () -> Unit,
+    onCheckUpdates: () -> Unit,
+    onOpenUrl: (String) -> Unit
 ) {
     val ui by NearlaneRuntime.state.collectAsState()
     val context = LocalContext.current
@@ -625,6 +638,64 @@ fun NearlaneAndroidApp(
                             }
                         ) {
                             Text("加入配对")
+                        }
+                    }
+                }
+            }
+
+            // 6. About & Manual Update Check Card
+            item {
+                val upd = ui.updateInfo
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = CarbonCard),
+                    shape = RoundedCornerShape(16.dp)
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("应用与更新", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                text = "v${upd.currentVersion}",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontFamily = FontFamily.Monospace,
+                                color = Color(0xFF9CA3AF)
+                            )
+                        }
+                        if (upd.message.isNotEmpty()) {
+                            Text(
+                                text = upd.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (upd.hasUpdate) SignalVermilionLight else Color(0xFFD1D5DB)
+                            )
+                        }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedButton(
+                                enabled = !upd.checking,
+                                onClick = onCheckUpdates
+                            ) {
+                                Text(if (upd.checking) "正在检查…" else stringResource(R.string.action_check_updates))
+                            }
+                            if (upd.checking) {
+                                CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                            }
+                            if (upd.hasUpdate && upd.downloadUrl.isNotEmpty()) {
+                                Button(
+                                    colors = ButtonDefaults.buttonColors(containerColor = SignalVermilion),
+                                    onClick = { onOpenUrl(upd.downloadUrl) }
+                                ) {
+                                    Text("下载新版本 APK")
+                                }
+                            } else if (upd.checked) {
+                                TextButton(onClick = { onOpenUrl(upd.releaseUrl) }) {
+                                    Text("查看 Release", color = SignalVermilionLight)
+                                }
+                            }
                         }
                     }
                 }
