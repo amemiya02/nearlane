@@ -1,8 +1,8 @@
 //! Local IPC Wire Frames reusing `nearlane-proto` envelope + version negotiation (§4.4).
 
 use nearlane_core::{
-    CoreEvent, LinkDoctorReport, OfflineQueueItem, PendingGuestOfferInfo, ReceivedTextItem,
-    TransferHistoryRecord,
+    ActiveTransferInfo, CoreEvent, LinkDoctorReport, OfflineQueueItem, PendingGuestOfferInfo,
+    ReceivedTextItem, TransferHistoryRecord,
 };
 use nearlane_discovery::{DiscoveredPeer, VisibilityMode};
 use nearlane_identity::{FleetMember, KeyStorageKind};
@@ -109,6 +109,10 @@ pub enum IpcRequest {
     DismissText {
         transfer_id_hex: String,
     },
+    Transfers,
+    DismissTransfer {
+        transfer_id_hex: String,
+    },
     SetVisibility {
         mode: VisibilityMode,
     },
@@ -135,6 +139,7 @@ pub enum IpcResponse {
     QueueItems(Vec<OfflineQueueItem>),
     History(Vec<TransferHistoryRecord>),
     RecentTexts(Vec<ReceivedTextItem>),
+    Transfers(Vec<ActiveTransferInfo>),
     Doctor(LinkDoctorReport),
     DiagExported { path: String },
     Subscribed,

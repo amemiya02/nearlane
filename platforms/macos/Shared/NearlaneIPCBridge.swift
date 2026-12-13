@@ -174,6 +174,26 @@ public struct ReceivedTextDTO: Decodable, Identifiable, Sendable {
     public let timestamp_ms: Int64
 }
 
+public struct ActiveTransferDTO: Decodable, Identifiable, Sendable {
+    public var id: String { transfer_id_hex }
+    public let transfer_id_hex: String
+    public let direction: String
+    public let peer_name: String
+    public let item_names: [String]
+    public let status: String
+    public let bytes_transferred: UInt64
+    public let total_bytes: UInt64
+    public let entries_completed: UInt64
+    public let total_entries: UInt64
+    public let speed_bytes_per_sec: UInt64
+    public let error_message: String?
+    public let updated_at_ms: Int64
+
+    public var isActive: Bool {
+        status == "connecting" || status == "waiting_approval" || status == "transferring" || status == "committing"
+    }
+}
+
 public struct LocalInterfaceDTO: Decodable, Identifiable, Sendable {
     public var id: String { "\(name)-\(ip)" }
     public let name: String

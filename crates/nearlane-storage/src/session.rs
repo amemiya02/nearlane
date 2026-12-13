@@ -19,7 +19,8 @@ use crate::quarantine::{SecurityMetadataPolicy, apply_file_metadata_and_quaranti
 use crate::safe_io::{
     available_disk_space, batch_sync_staging, copy_dir_recursive, create_dir_beneath_root,
     fdatasync_file, increment_conflict_name, move_to_trash, open_file_beneath_root,
-    preallocate_large_file, rename_noreplace, sync_parent_dir, write_all_at_offset,
+    preallocate_large_file, rename_noreplace, sync_file_path_data, sync_parent_dir,
+    write_all_at_offset,
 };
 
 /// Space headroom reserved during preflight check: 512 MiB (§6.1 #1).
@@ -202,6 +203,7 @@ pub struct ReceiveStorageSession {
     pending_small_files: Vec<u32>,
     pending_chunks: Vec<(u32, u32, [u8; 32])>,
     dirty_files: BTreeSet<PathBuf>,
+    dirty_large_files: BTreeSet<u32>,
 }
 
 impl ReceiveStorageSession {
@@ -252,6 +254,7 @@ impl ReceiveStorageSession {
                 pending_small_files: Vec::new(),
                 pending_chunks: Vec::new(),
                 dirty_files: BTreeSet::new(),
+                dirty_large_files: BTreeSet::new(),
             });
         }
 
@@ -298,6 +301,7 @@ impl ReceiveStorageSession {
             pending_small_files: Vec::new(),
             pending_chunks: Vec::new(),
             dirty_files: BTreeSet::new(),
+            dirty_large_files: BTreeSet::new(),
         })
     }
 
@@ -425,6 +429,7 @@ impl ReceiveStorageSession {
 
             let file = open_file_beneath_root(&payload_dir, &meta.rel_path, true, true)?;
             write_all_at_offset(&file, 0, data)?;
+            drop(file);
             let staged_path = payload_dir.join(&meta.rel_path);
             let file_name = Path::new(&meta.rel_path)
                 .file_name()
@@ -479,6 +484,13 @@ impl ReceiveStorageSession {
                 return Ok(());
             }
         }
+        if self
+            .pending_chunks
+            .iter()
+            .any(|&(f, c, _)| f == file_index && c == chunk_index)
+        {
+            return Ok(());
+        }
 
         let payload_dir = payload_root(&self.staging_dir);
         let staged_path = payload_dir.join(&meta.rel_path);
@@ -491,7 +503,7 @@ impl ReceiveStorageSession {
         let file = self.open_large_files.get(&file_index).unwrap();
         write_all_at_offset(file, offset, data)?;
 
-        self.dirty_files.insert(staged_path);
+        self.dirty_large_files.insert(file_index);
         self.pending_chunks.push((file_index, chunk_index, chunk_hash));
         self.bytes_since_checkpoint += data.len() as u64;
         self.maybe_checkpoint()?;
@@ -589,9 +601,21 @@ impl ReceiveStorageSession {
             return Ok(());
         }
         // Step 1: fdatasync all modified files BEFORE updating the journal (§5.5)
+        for &fidx in &self.dirty_large_files {
+            if let Some(file) = self.open_large_files.get(&fidx) {
+                fdatasync_file(file)?;
+            } else if let Some(meta) = self.journal.entries.get(&fidx) {
+                let staged_path = payload_root(&self.staging_dir).join(&meta.rel_path);
+                if staged_path.exists() {
+                    sync_file_path_data(&staged_path)?;
+                }
+            }
+        }
+        self.dirty_large_files.clear();
+
         for p in &self.dirty_files {
-            if let Ok(f) = File::open(p) {
-                fdatasync_file(&f)?;
+            if p.exists() {
+                sync_file_path_data(p)?;
             }
         }
         self.dirty_files.clear();
@@ -960,5 +984,62 @@ mod tests {
         let report = recover_staging_dirs(&dest).unwrap();
         assert_eq!(report.completed_synced_sessions.len(), 1);
         assert_eq!(fs::read(dest.join("docs/report.txt")).unwrap(), b"crash-proof");
+    }
+
+    #[test]
+    fn large_file_chunk_checkpoint_seal_and_commit() {
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("Nearlane");
+        fs::create_dir_all(&dest).unwrap();
+
+        let chunk0 = vec![0xABu8; CHUNK_SIZE as usize];
+        let chunk1 = vec![0xCDu8; 512 * 1024];
+        let total_size = (chunk0.len() + chunk1.len()) as u64;
+        let h0 = *blake3::hash(&chunk0).as_bytes();
+        let h1 = *blake3::hash(&chunk1).as_bytes();
+        let root = compute_hashlist_root(&[h0, h1]);
+
+        let tid = [0x77u8; 16];
+        let mut sess = ReceiveStorageSession::open_or_resume(
+            tid,
+            [0x88u8; 32],
+            dest.clone(),
+            None,
+            1,
+            total_size,
+            total_size,
+            StorageTargetMode::NativeAtomic,
+            ConflictPolicy::AutoRename,
+            SecurityMetadataPolicy::guest(),
+            0,
+        )
+        .unwrap();
+        sess.ingest_manifest_entries(
+            vec![ManifestEntry {
+                index: 0,
+                kind: entry_kind::LARGE_FILE,
+                rel_path: "archive.zip".into(),
+                size: total_size,
+                mtime_ns: 1_700_000_000_000_000_000,
+                exec: false,
+            }],
+            [0x88u8; 32],
+        )
+        .unwrap();
+
+        // Write chunk 0 and flush mid-transfer checkpoint (exercises Windows FlushFileBuffers!)
+        sess.write_verified_chunk(0, 0, h0, &chunk0).unwrap();
+        sess.flush_checkpoint().unwrap();
+
+        // Write chunk 1, verify FileSeal, and commit
+        sess.write_verified_chunk(0, 1, h1, &chunk1).unwrap();
+        assert!(sess.verify_file_seal(0, 2, root).unwrap());
+        let ack = sess.commit().unwrap();
+        assert_eq!(ack.committed_entries, 1);
+
+        let committed = fs::read(dest.join("archive.zip")).unwrap();
+        assert_eq!(committed.len(), total_size as usize);
+        assert_eq!(&committed[..chunk0.len()], &chunk0[..]);
+        assert_eq!(&committed[chunk0.len()..], &chunk1[..]);
     }
 }

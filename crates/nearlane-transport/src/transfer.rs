@@ -4,15 +4,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nearlane_proto::{
     ARENA_FILE_THRESHOLD, ARENA_MAX_PAYLOAD, ArenaAck, ArenaEntry, ArenaHeader, CHUNK_SIZE,
-    Cancel, ChunkAck, ChunkHeader, FileHashListPage, FileSeal, HashListRequest,
+    Cancel, ChunkAck, ChunkHeader, ErrorFrame, FileHashListPage, FileSeal, HashListRequest,
     MAX_BULK_FRAME_BYTES, MAX_CONTROL_FRAME_BYTES, MAX_HASHLIST_PAGE_ITEMS,
     MAX_MANIFEST_PAGE_ENTRIES, MAX_TOP_LEVEL_NAMES, ManifestEntry, ManifestPage, Preview,
     ResumeStatePage, SessionCommit, SessionCommitAck, SessionOffer, SessionVerdict, WireFrame,
-    compute_hashlist_root, compute_manifest_root, entry_kind, frame_type, preview_kind,
+    compute_hashlist_root, compute_manifest_root, entry_kind, error_code, frame_type, preview_kind,
     stream_tag, transfer_kind, verdict_code, write_envelope_async,
 };
 use nearlane_storage::{
@@ -24,6 +24,57 @@ use tracing::{debug, info, warn};
 use crate::TransportError;
 use crate::link::MultiPathLink;
 use crate::scheduler::{ChunkKey, ChunkScheduler};
+
+/// Timeout waiting for control handshake / manifest / resume frames.
+pub const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// Timeout waiting for receiver `SessionVerdict` (exceeds 60s Guest approval TTL).
+pub const VERDICT_TIMEOUT: Duration = Duration::from_secs(75);
+/// Maximum inactivity window during active transfer before reporting a stall/disconnect.
+pub const TRANSFER_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Timeout waiting for final `SessionCommitAck` (allows multi-GB fsync on slower disks).
+pub const COMMIT_ACK_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_UNIT_RETRIES: u32 = 5;
+
+/// Lifecycle phase reported alongside live transfer progress events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferPhase {
+    WaitingApproval,
+    Transferring,
+    Committing,
+}
+
+impl TransferPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WaitingApproval => "waiting_approval",
+            Self::Transferring => "transferring",
+            Self::Committing => "committing",
+        }
+    }
+}
+
+async fn with_timeout<T, F>(dur: Duration, label: &str, fut: F) -> Result<T, TransportError>
+where
+    F: std::future::Future<Output = Result<T, TransportError>>,
+{
+    match tokio::time::timeout(dur, fut).await {
+        Ok(res) => res,
+        Err(_) => Err(TransportError::Timeout(format!(
+            "{label} ({}s)",
+            dur.as_secs()
+        ))),
+    }
+}
+
+struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
+}
 
 /// Local item prepared for sending.
 #[derive(Debug, Clone)]
@@ -52,6 +103,7 @@ pub struct PreparedTransfer {
 #[derive(Debug, Clone)]
 pub struct TransferProgressEvent {
     pub transfer_id: [u8; 16],
+    pub phase: TransferPhase,
     pub bytes_transferred: u64,
     pub total_bytes: u64,
     pub entries_completed: u64,
@@ -304,24 +356,48 @@ pub async fn send_transfer_session(
     transfer: &PreparedTransfer,
     progress_tx: Option<mpsc::UnboundedSender<TransferProgressEvent>>,
 ) -> Result<SendResult, TransportError> {
-    let started = Instant::now();
     let primary = link.primary_path()?;
+    let total_entries = transfer.items.len() as u64;
 
     // 1. Send SessionOffer on primary control stream
     let offer = SessionOffer {
         transfer_id: transfer.transfer_id,
         manifest_root: transfer.manifest_root,
         kind: transfer.kind,
-        total_entries: transfer.items.len() as u64,
+        total_entries,
         total_bytes: transfer.total_bytes,
         max_file_bytes: transfer.max_file_bytes,
         top_level_names: transfer.top_level_names.clone(),
         preview: transfer.preview.clone(),
     };
-    primary.send_control(&WireFrame::SessionOffer(offer)).await?;
+    with_timeout(
+        CONTROL_IO_TIMEOUT,
+        "sending SessionOffer",
+        primary.send_control(&WireFrame::SessionOffer(offer)),
+    )
+    .await?;
 
-    // 2. Wait for SessionVerdict
-    let verdict = match primary.recv_control().await? {
+    let approval_wait_started = Instant::now();
+    emit_progress(
+        &progress_tx,
+        transfer.transfer_id,
+        TransferPhase::WaitingApproval,
+        0,
+        transfer.total_bytes,
+        0,
+        total_entries,
+        0,
+        approval_wait_started,
+    );
+
+    // 2. Wait for SessionVerdict (bounded > 60s Guest approval TTL)
+    let verdict = match with_timeout(
+        VERDICT_TIMEOUT,
+        "waiting for peer approval / SessionVerdict",
+        primary.recv_control(),
+    )
+    .await?
+    {
         Some(WireFrame::SessionVerdict(v)) => v,
         Some(WireFrame::Error(e)) => {
             return Err(TransportError::RemoteError {
@@ -339,9 +415,12 @@ pub async fn send_transfer_session(
         });
     }
 
+    // Measure actual transfer speed starting after peer acceptance.
+    let started = Instant::now();
+
     // 3. Send Manifest stream (tag 0x03) on primary connection
     let pages = build_manifest_pages(&transfer.transfer_id, &transfer.items);
-    {
+    with_timeout(CONTROL_IO_TIMEOUT, "sending Manifest stream", async {
         let mut uni = primary.connection.open_uni().await?;
         uni.write_all(&[stream_tag::MANIFEST]).await?;
         for page in &pages {
@@ -354,20 +433,102 @@ pub async fn send_transfer_session(
             .await?;
         }
         uni.finish()?;
-    }
+        Ok(())
+    })
+    .await?;
 
     // 4. Read ResumeState stream (tag 0x04) sent back by receiver
-    let (completed_small, completed_chunks) = read_resume_state_stream(&primary.connection).await?;
+    let (completed_small, completed_chunks) = with_timeout(
+        CONTROL_IO_TIMEOUT,
+        "reading ResumeState from receiver",
+        read_resume_state_stream(&primary.connection),
+    )
+    .await?;
     debug!(
         small_skipped = completed_small.len(),
         large_files_with_resume = completed_chunks.len(),
         "received resume state"
     );
 
+    // Account for directories + already-resumed entries so progress starts accurately.
     let mut bytes_sent: u64 = 0;
-    let mut entries_completed: u64 = completed_small.len() as u64;
+    let mut resumed_bytes: u64 = 0;
+    let mut entries_completed: u64 = 0;
 
-    // 5. Pack small files into <= 4 MiB Arena batches and send on uni stream tag 0x01
+    for item in &transfer.items {
+        match item.entry.kind {
+            entry_kind::DIRECTORY => {
+                entries_completed += 1;
+            }
+            entry_kind::SMALL_FILE if completed_small.contains(&item.entry.index) => {
+                bytes_sent += item.entry.size;
+                resumed_bytes += item.entry.size;
+                entries_completed += 1;
+            }
+            _ => {}
+        }
+    }
+
+    // 5. Prepare large-file chunk plan up front so resumed large-file bytes are included in initial progress.
+    let mut chunk_keys = Vec::new();
+    let mut chunk_sizes: HashMap<ChunkKey, u64> = HashMap::new();
+    let mut remaining_chunks_per_file: HashMap<u32, u32> = HashMap::new();
+    let mut large_file_hashes: HashMap<u32, Vec<[u8; 32]>> = HashMap::new();
+    let item_by_index: HashMap<u32, &LocalSendItem> =
+        transfer.items.iter().map(|it| (it.entry.index, it)).collect();
+
+    for item in &transfer.items {
+        if item.entry.kind != entry_kind::LARGE_FILE {
+            continue;
+        }
+        let num_chunks = item.entry.size.div_ceil(CHUNK_SIZE as u64) as u32;
+        if num_chunks == 0 {
+            entries_completed += 1;
+            large_file_hashes.insert(item.entry.index, Vec::new());
+            continue;
+        }
+        let mut hashes = vec![[0u8; 32]; num_chunks as usize];
+        let done_set = completed_chunks.get(&item.entry.index);
+        let mut remaining = 0u32;
+        for cidx in 0..num_chunks {
+            let csize = chunk_byte_len(item.entry.size, cidx);
+            if done_set.map(|s| s.contains(&cidx)).unwrap_or(false) {
+                // §5.5: Re-read and hash skipped chunks to include in FileSeal so silent source mutation is detected!
+                let buf = read_file_chunk(item, cidx)?;
+                hashes[cidx as usize] = *blake3::hash(&buf).as_bytes();
+                bytes_sent += csize;
+                resumed_bytes += csize;
+            } else {
+                let key = ChunkKey {
+                    file_index: item.entry.index,
+                    chunk_index: cidx,
+                };
+                chunk_keys.push(key);
+                chunk_sizes.insert(key, csize);
+                remaining += 1;
+            }
+        }
+        if remaining == 0 {
+            entries_completed += 1;
+        } else {
+            remaining_chunks_per_file.insert(item.entry.index, remaining);
+        }
+        large_file_hashes.insert(item.entry.index, hashes);
+    }
+
+    emit_progress(
+        &progress_tx,
+        transfer.transfer_id,
+        TransferPhase::Transferring,
+        bytes_sent,
+        transfer.total_bytes,
+        entries_completed,
+        total_entries,
+        0,
+        started,
+    );
+
+    // 6. Pack small files into <= 4 MiB Arena batches and send on uni stream tag 0x01
     let mut arena_seq: u32 = 0;
     let mut cur_entries: Vec<ArenaEntry> = Vec::new();
     let mut cur_payload: Vec<u8> = Vec::new();
@@ -403,10 +564,12 @@ pub async fn send_transfer_session(
             emit_progress(
                 &progress_tx,
                 transfer.transfer_id,
+                TransferPhase::Transferring,
                 bytes_sent,
                 transfer.total_bytes,
                 entries_completed,
-                transfer.items.len() as u64,
+                total_entries,
+                bytes_sent.saturating_sub(resumed_bytes),
                 started,
             );
             arena_seq += 1;
@@ -437,42 +600,17 @@ pub async fn send_transfer_session(
         emit_progress(
             &progress_tx,
             transfer.transfer_id,
+            TransferPhase::Transferring,
             bytes_sent,
             transfer.total_bytes,
             entries_completed,
-            transfer.items.len() as u64,
+            total_entries,
+            bytes_sent.saturating_sub(resumed_bytes),
             started,
         );
     }
 
-    // 6. Send large files in 4 MiB chunks via multi-path ChunkScheduler
-    let mut chunk_keys = Vec::new();
-    let mut large_file_hashes: HashMap<u32, Vec<[u8; 32]>> = HashMap::new();
-    let item_by_index: HashMap<u32, &LocalSendItem> =
-        transfer.items.iter().map(|it| (it.entry.index, it)).collect();
-
-    for item in &transfer.items {
-        if item.entry.kind != entry_kind::LARGE_FILE {
-            continue;
-        }
-        let num_chunks = item.entry.size.div_ceil(CHUNK_SIZE as u64) as u32;
-        let mut hashes = vec![[0u8; 32]; num_chunks as usize];
-        let done_set = completed_chunks.get(&item.entry.index);
-        for cidx in 0..num_chunks {
-            if done_set.map(|s| s.contains(&cidx)).unwrap_or(false) {
-                // §5.5: Re-read and hash skipped chunks to include in FileSeal so silent source mutation is detected!
-                let buf = read_file_chunk(item, cidx)?;
-                hashes[cidx as usize] = *blake3::hash(&buf).as_bytes();
-            } else {
-                chunk_keys.push(ChunkKey {
-                    file_index: item.entry.index,
-                    chunk_index: cidx,
-                });
-            }
-        }
-        large_file_hashes.insert(item.entry.index, hashes);
-    }
-
+    // 7. Send large files in 4 MiB chunks via multi-path ChunkScheduler
     if !chunk_keys.is_empty() {
         let initial_paths: Vec<(u32, f64)> = link
             .live_paths()
@@ -480,6 +618,9 @@ pub async fn send_transfer_session(
             .map(|p| (p.path_id, p.metrics.read().ema_bytes_per_sec))
             .collect();
         let mut scheduler = ChunkScheduler::new(chunk_keys, initial_paths);
+        let mut acked_chunks: HashSet<ChunkKey> = HashSet::new();
+        let mut chunk_retries: HashMap<ChunkKey, u32> = HashMap::new();
+        let mut last_send_err: Option<TransportError> = None;
 
         while !scheduler.is_complete() {
             // Dispatch up to concurrency cap from scheduler across live paths
@@ -502,41 +643,68 @@ pub async fn send_transfer_session(
                 let key = assign.key;
                 batch_tasks.push(tokio::spawn(async move {
                     let t0 = Instant::now();
-                    let res = send_single_chunk(&path.connection, tid, key, chunk_hash, &data).await;
+                    let res = with_timeout(
+                        TRANSFER_STALL_TIMEOUT,
+                        "sending file chunk to receiver",
+                        send_single_chunk(&path.connection, tid, key, chunk_hash, &data),
+                    )
+                    .await;
                     let dt = t0.elapsed().as_secs_f64();
                     (assign.path_id, key, data.len() as u64, dt, res)
                 }));
             }
 
             if batch_tasks.is_empty() {
-                break;
+                return Err(last_send_err.unwrap_or(TransportError::NoLivePaths));
             }
 
             // Await stream sends and corresponding ChunkAcks on primary control stream
             let mut expected_acks = 0usize;
             for task in batch_tasks {
                 match task.await {
-                    Ok((pid, key, len, dt, Ok(()))) => {
+                    Ok((pid, _key, len, dt, Ok(()))) => {
                         if let Some(p) = link.get_path(pid) {
                             p.metrics.write().record_transfer(len, dt);
                             scheduler.update_path_ema(pid, p.metrics.read().ema_bytes_per_sec);
                         }
-                        bytes_sent += len;
                         expected_acks += 1;
-                        let _ = key;
                     }
                     Ok((pid, key, _, _, Err(e))) => {
                         warn!(path = pid, chunk = key.chunk_index, error = %e, "chunk send failed; failing over");
-                        let _ = link.mark_path_down(pid).await;
                         scheduler.mark_path_down(pid);
+                        match link.mark_path_down(pid).await {
+                            Ok(_) => {
+                                last_send_err = Some(e);
+                            }
+                            Err(_) => {
+                                return Err(e);
+                            }
+                        }
                     }
-                    Err(_) => {}
+                    Err(e) => {
+                        return Err(TransportError::PathBindingFailed(format!(
+                            "chunk send worker panicked: {e}"
+                        )));
+                    }
                 }
+            }
+
+            if expected_acks == 0 {
+                if link.live_paths().is_empty() {
+                    return Err(last_send_err.unwrap_or(TransportError::NoLivePaths));
+                }
+                continue;
             }
 
             let ctrl = link.primary_path()?;
             for _ in 0..expected_acks {
-                match ctrl.recv_control().await? {
+                match with_timeout(
+                    TRANSFER_STALL_TIMEOUT,
+                    "waiting for ChunkAck from receiver",
+                    ctrl.recv_control(),
+                )
+                .await?
+                {
                     Some(WireFrame::ChunkAck(ack)) => {
                         let key = ChunkKey {
                             file_index: ack.file_index,
@@ -544,7 +712,38 @@ pub async fn send_transfer_session(
                         };
                         if ack.verified {
                             scheduler.ack_chunk(key);
+                            if acked_chunks.insert(key) {
+                                bytes_sent += chunk_sizes.get(&key).copied().unwrap_or(0);
+                                if let Some(rem) = remaining_chunks_per_file.get_mut(&key.file_index) {
+                                    *rem = rem.saturating_sub(1);
+                                    if *rem == 0 {
+                                        entries_completed += 1;
+                                    }
+                                }
+                                emit_progress(
+                                    &progress_tx,
+                                    transfer.transfer_id,
+                                    TransferPhase::Transferring,
+                                    bytes_sent,
+                                    transfer.total_bytes,
+                                    entries_completed,
+                                    total_entries,
+                                    bytes_sent.saturating_sub(resumed_bytes),
+                                    started,
+                                );
+                            }
                         } else {
+                            let retries = chunk_retries.entry(key).or_insert(0);
+                            *retries += 1;
+                            if *retries > MAX_UNIT_RETRIES {
+                                return Err(TransportError::RemoteError {
+                                    code: error_code::HASH_MISMATCH,
+                                    detail: format!(
+                                        "chunk {} of file {} failed hash verification {} times",
+                                        key.chunk_index, key.file_index, MAX_UNIT_RETRIES
+                                    ),
+                                });
+                            }
                             scheduler.requeue_chunk(key);
                         }
                     }
@@ -564,41 +763,68 @@ pub async fn send_transfer_session(
                     }
                 }
             }
-
-            emit_progress(
-                &progress_tx,
-                transfer.transfer_id,
-                bytes_sent,
-                transfer.total_bytes,
-                entries_completed,
-                transfer.items.len() as u64,
-                started,
-            );
         }
     }
 
-    // 7. Send FileSeal for every large file (handles HashListRequest if receiver detects mismatch!)
+    // 8. Send FileSeal for every large file (handles HashListRequest if receiver detects mismatch!)
     let ctrl = link.primary_path()?;
     for (file_index, hashes) in &large_file_hashes {
         let root = compute_hashlist_root(hashes);
-        ctrl.send_control(&WireFrame::FileSeal(FileSeal {
-            transfer_id: transfer.transfer_id,
-            file_index: *file_index,
-            chunk_count: hashes.len() as u32,
-            hashlist_root: root,
-        }))
+        with_timeout(
+            CONTROL_IO_TIMEOUT,
+            "sending FileSeal",
+            ctrl.send_control(&WireFrame::FileSeal(FileSeal {
+                transfer_id: transfer.transfer_id,
+                file_index: *file_index,
+                chunk_count: hashes.len() as u32,
+                hashlist_root: root,
+            })),
+        )
         .await?;
     }
 
-    // 8. Send SessionCommit and await SessionCommitAck (or handle HashListRequest before ack)
-    ctrl.send_control(&WireFrame::SessionCommit(SessionCommit {
-        transfer_id: transfer.transfer_id,
-    }))
+    // 9. Send SessionCommit and await SessionCommitAck (or handle HashListRequest before ack)
+    with_timeout(
+        CONTROL_IO_TIMEOUT,
+        "sending SessionCommit",
+        ctrl.send_control(&WireFrame::SessionCommit(SessionCommit {
+            transfer_id: transfer.transfer_id,
+        })),
+    )
     .await?;
 
+    emit_progress(
+        &progress_tx,
+        transfer.transfer_id,
+        TransferPhase::Committing,
+        bytes_sent.min(transfer.total_bytes),
+        transfer.total_bytes,
+        entries_completed.min(total_entries),
+        total_entries,
+        bytes_sent.saturating_sub(resumed_bytes),
+        started,
+    );
+
     loop {
-        match ctrl.recv_control().await? {
+        match with_timeout(
+            COMMIT_ACK_TIMEOUT,
+            "waiting for receiver SessionCommitAck",
+            ctrl.recv_control(),
+        )
+        .await?
+        {
             Some(WireFrame::SessionCommitAck(ack)) => {
+                emit_progress(
+                    &progress_tx,
+                    transfer.transfer_id,
+                    TransferPhase::Committing,
+                    transfer.total_bytes,
+                    transfer.total_bytes,
+                    total_entries,
+                    total_entries,
+                    bytes_sent.saturating_sub(resumed_bytes),
+                    started,
+                );
                 return Ok(SendResult {
                     ack,
                     skipped_local: transfer.skipped_symlinks_or_special,
@@ -609,28 +835,32 @@ pub async fn send_transfer_session(
             Some(WireFrame::HashListRequest(req)) => {
                 // Stream FileHashList pages (tag 0x05) per §5.5
                 if let Some(hashes) = large_file_hashes.get(&req.file_index) {
-                    let mut uni = ctrl.connection.open_uni().await?;
-                    uni.write_all(&[stream_tag::FILE_HASHLIST]).await?;
-                    let chunks_of_hashes: Vec<_> =
-                        hashes.chunks(MAX_HASHLIST_PAGE_ITEMS).collect();
-                    let total_pages = chunks_of_hashes.len();
-                    for (pi, slice) in chunks_of_hashes.into_iter().enumerate() {
-                        let page = FileHashListPage {
-                            transfer_id: transfer.transfer_id,
-                            file_index: req.file_index,
-                            start_chunk: (pi * MAX_HASHLIST_PAGE_ITEMS) as u32,
-                            is_last: pi + 1 == total_pages,
-                            hashes: slice.to_vec(),
-                        };
-                        write_envelope_async(
-                            &mut uni,
-                            frame_type::FILE_HASHLIST_PAGE,
-                            &page,
-                            MAX_BULK_FRAME_BYTES,
-                        )
-                        .await?;
-                    }
-                    uni.finish()?;
+                    with_timeout(CONTROL_IO_TIMEOUT, "sending FileHashList", async {
+                        let mut uni = ctrl.connection.open_uni().await?;
+                        uni.write_all(&[stream_tag::FILE_HASHLIST]).await?;
+                        let chunks_of_hashes: Vec<_> =
+                            hashes.chunks(MAX_HASHLIST_PAGE_ITEMS).collect();
+                        let total_pages = chunks_of_hashes.len();
+                        for (pi, slice) in chunks_of_hashes.into_iter().enumerate() {
+                            let page = FileHashListPage {
+                                transfer_id: transfer.transfer_id,
+                                file_index: req.file_index,
+                                start_chunk: (pi * MAX_HASHLIST_PAGE_ITEMS) as u32,
+                                is_last: pi + 1 == total_pages,
+                                hashes: slice.to_vec(),
+                            };
+                            write_envelope_async(
+                                &mut uni,
+                                frame_type::FILE_HASHLIST_PAGE,
+                                &page,
+                                MAX_BULK_FRAME_BYTES,
+                            )
+                            .await?;
+                        }
+                        uni.finish()?;
+                        Ok(())
+                    })
+                    .await?;
                 }
             }
             Some(WireFrame::Cancel(c)) => {
@@ -649,6 +879,11 @@ pub async fn send_transfer_session(
             }
         }
     }
+}
+
+fn chunk_byte_len(file_size: u64, chunk_index: u32) -> u64 {
+    let offset = (chunk_index as u64) * (CHUNK_SIZE as u64);
+    file_size.saturating_sub(offset).min(CHUNK_SIZE as u64)
 }
 
 fn read_file_chunk(item: &LocalSendItem, chunk_index: u32) -> Result<Vec<u8>, TransportError> {
@@ -679,21 +914,31 @@ async fn send_arena_batch(
         batch_hash,
         entries: entries.to_vec(),
     };
-    loop {
+    for attempt in 0..=MAX_UNIT_RETRIES {
         let primary = link.primary_path()?;
-        let mut uni = primary.connection.open_uni().await?;
-        uni.write_all(&[stream_tag::ARENA]).await?;
-        write_envelope_async(&mut uni, frame_type::ARENA_HEADER, &header, MAX_BULK_FRAME_BYTES)
-            .await?;
-        uni.write_all(payload).await?;
-        uni.finish()?;
+        with_timeout(TRANSFER_STALL_TIMEOUT, "sending Arena batch", async {
+            let mut uni = primary.connection.open_uni().await?;
+            uni.write_all(&[stream_tag::ARENA]).await?;
+            write_envelope_async(&mut uni, frame_type::ARENA_HEADER, &header, MAX_BULK_FRAME_BYTES)
+                .await?;
+            uni.write_all(payload).await?;
+            uni.finish()?;
+            Ok(())
+        })
+        .await?;
 
-        match primary.recv_control().await? {
+        match with_timeout(
+            TRANSFER_STALL_TIMEOUT,
+            "waiting for ArenaAck from receiver",
+            primary.recv_control(),
+        )
+        .await?
+        {
             Some(WireFrame::ArenaAck(ack)) if ack.arena_seq == arena_seq => {
                 if ack.verified {
                     return Ok(());
                 }
-                warn!(arena_seq, "Arena batch hash mismatch; retransmitting");
+                warn!(arena_seq, attempt, "Arena batch hash mismatch; retransmitting");
             }
             Some(WireFrame::Cancel(c)) => return Err(TransportError::Cancelled { reason: c.reason }),
             Some(WireFrame::Error(e)) => {
@@ -705,6 +950,10 @@ async fn send_arena_batch(
             _ => return Err(TransportError::Proto(nearlane_proto::ProtoError::UnexpectedEof)),
         }
     }
+    Err(TransportError::RemoteError {
+        code: error_code::HASH_MISMATCH,
+        detail: format!("arena batch {arena_seq} failed hash verification {MAX_UNIT_RETRIES} times"),
+    })
 }
 
 async fn send_single_chunk(
@@ -775,24 +1024,33 @@ async fn read_resume_state_stream(
     Ok((small_done, large_done))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_progress(
     tx: &Option<mpsc::UnboundedSender<TransferProgressEvent>>,
     transfer_id: [u8; 16],
+    phase: TransferPhase,
     bytes_transferred: u64,
     total_bytes: u64,
     entries_completed: u64,
     total_entries: u64,
+    session_bytes: u64,
     started: Instant,
 ) {
     if let Some(tx) = tx {
         let dt = started.elapsed().as_secs_f64().max(0.001);
+        let speed = if session_bytes == 0 {
+            0
+        } else {
+            (session_bytes as f64 / dt) as u64
+        };
         let _ = tx.send(TransferProgressEvent {
             transfer_id,
+            phase,
             bytes_transferred,
             total_bytes,
             entries_completed,
             total_entries,
-            speed_bytes_per_sec: (bytes_transferred as f64 / dt) as u64,
+            speed_bytes_per_sec: speed,
         });
     }
 }
@@ -826,7 +1084,51 @@ pub enum ReceiveOutcome {
 }
 
 /// Receive a single session on `link` after `SessionOffer` has been read from the control stream.
+///
+/// Guarantees that any local receiver error (storage failure, stall timeout, broken stream, quota
+/// violation) sends a `WireFrame::Error` back to the sender before returning so neither side hangs.
 pub async fn receive_transfer_session(
+    link: &MultiPathLink,
+    offer: SessionOffer,
+    decision: OfferDecision,
+    progress_tx: Option<mpsc::UnboundedSender<TransferProgressEvent>>,
+) -> Result<ReceiveOutcome, TransportError> {
+    let tid = offer.transfer_id;
+    let res = receive_transfer_session_inner(link, offer, decision, progress_tx).await;
+    if let Err(ref err) = res {
+        let notify_code = match err {
+            TransportError::RemoteError { .. }
+            | TransportError::Cancelled { .. }
+            | TransportError::VerdictRejected { .. } => None,
+            TransportError::Storage(nearlane_storage::StorageError::QuotaExceeded(_)) => {
+                Some(error_code::QUOTA_EXCEEDED)
+            }
+            TransportError::Storage(_) | TransportError::Io(_) => Some(error_code::STORAGE_FAILED),
+            TransportError::Timeout(_) => Some(error_code::SESSION_TIMEOUT),
+            TransportError::Proto(_) | TransportError::PathBindingFailed(_) => {
+                Some(error_code::PROTOCOL_VIOLATION)
+            }
+            _ => None,
+        };
+        if let Some(code) = notify_code {
+            if let Ok(primary) = link.primary_path() {
+                let frame = WireFrame::Error(ErrorFrame {
+                    code,
+                    transfer_id: Some(tid),
+                    detail: err.to_string(),
+                });
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    primary.send_control(&frame),
+                )
+                .await;
+            }
+        }
+    }
+    res
+}
+
+async fn receive_transfer_session_inner(
     link: &MultiPathLink,
     offer: SessionOffer,
     decision: OfferDecision,
@@ -862,13 +1164,16 @@ pub async fn receive_transfer_session(
             verdict_code,
             missing_bytes,
         } => {
-            primary
-                .send_control(&WireFrame::SessionVerdict(SessionVerdict {
+            let _ = with_timeout(
+                CONTROL_IO_TIMEOUT,
+                "sending SessionVerdict(Reject)",
+                primary.send_control(&WireFrame::SessionVerdict(SessionVerdict {
                     transfer_id: offer.transfer_id,
                     code: verdict_code,
                     missing_bytes,
-                }))
-                .await?;
+                })),
+            )
+            .await;
             return Err(TransportError::VerdictRejected {
                 code: verdict_code,
                 missing_bytes,
@@ -896,26 +1201,32 @@ pub async fn receive_transfer_session(
         ) {
             Ok(s) => Some(s),
             Err(nearlane_storage::StorageError::InsufficientSpace { missing_bytes }) => {
-                primary
-                    .send_control(&WireFrame::SessionVerdict(SessionVerdict {
+                let _ = with_timeout(
+                    CONTROL_IO_TIMEOUT,
+                    "sending SessionVerdict(InsufficientSpace)",
+                    primary.send_control(&WireFrame::SessionVerdict(SessionVerdict {
                         transfer_id: offer.transfer_id,
                         code: verdict_code::INSUFFICIENT_SPACE,
                         missing_bytes,
-                    }))
-                    .await?;
+                    })),
+                )
+                .await;
                 return Err(TransportError::VerdictRejected {
                     code: verdict_code::INSUFFICIENT_SPACE,
                     missing_bytes,
                 });
             }
             Err(nearlane_storage::StorageError::FileTooLarge { .. }) => {
-                primary
-                    .send_control(&WireFrame::SessionVerdict(SessionVerdict {
+                let _ = with_timeout(
+                    CONTROL_IO_TIMEOUT,
+                    "sending SessionVerdict(FileTooLarge)",
+                    primary.send_control(&WireFrame::SessionVerdict(SessionVerdict {
                         transfer_id: offer.transfer_id,
                         code: verdict_code::FILE_TOO_LARGE,
                         missing_bytes: 0,
-                    }))
-                    .await?;
+                    })),
+                )
+                .await;
                 return Err(TransportError::VerdictRejected {
                     code: verdict_code::FILE_TOO_LARGE,
                     missing_bytes: 0,
@@ -926,16 +1237,19 @@ pub async fn receive_transfer_session(
     };
 
     // Send Accepted verdict
-    primary
-        .send_control(&WireFrame::SessionVerdict(SessionVerdict {
+    with_timeout(
+        CONTROL_IO_TIMEOUT,
+        "sending SessionVerdict(Accepted)",
+        primary.send_control(&WireFrame::SessionVerdict(SessionVerdict {
             transfer_id: offer.transfer_id,
             code: verdict_code::ACCEPTED,
             missing_bytes: 0,
-        }))
-        .await?;
+        })),
+    )
+    .await?;
 
     // Receive Manifest stream (tag 0x03)
-    {
+    with_timeout(CONTROL_IO_TIMEOUT, "receiving Manifest stream", async {
         let mut uni = primary.connection.accept_uni().await?;
         let mut tag = [0u8; 1];
         uni.read_exact(&mut tag).await?;
@@ -961,10 +1275,12 @@ pub async fn receive_transfer_session(
                 }
             }
         }
-    }
+        Ok(())
+    })
+    .await?;
 
     // Send ResumeState stream (tag 0x04) back to sender
-    {
+    with_timeout(CONTROL_IO_TIMEOUT, "sending ResumeState stream", async {
         let resume_page = if let Some(ref st) = storage_opt {
             build_resume_state_page(offer.transfer_id, &st.journal)
         } else {
@@ -987,32 +1303,104 @@ pub async fn receive_transfer_session(
         )
         .await?;
         uni.finish()?;
+        Ok(())
+    })
+    .await?;
+
+    // Compute resumed baseline & per-file remaining chunk counts for accurate progress
+    let mut bytes_received: u64 = 0;
+    let mut resumed_bytes: u64 = 0;
+    let mut entries_completed: u64 = 0;
+    let mut large_chunks_remaining: HashMap<u32, u32> = HashMap::new();
+    let mut received_chunk_keys: HashSet<ChunkKey> = HashSet::new();
+    if let Some(ref st) = storage_opt {
+        for entry in st.journal.entries.values() {
+            match entry.kind {
+                entry_kind::DIRECTORY => {
+                    entries_completed += 1;
+                }
+                entry_kind::SMALL_FILE
+                    if st.journal.completed_small_files.contains(&entry.index) =>
+                {
+                    bytes_received += entry.size;
+                    resumed_bytes += entry.size;
+                    entries_completed += 1;
+                }
+                entry_kind::LARGE_FILE => {
+                    let num_chunks = entry.size.div_ceil(CHUNK_SIZE as u64) as u32;
+                    let done_map = st.journal.completed_chunks.get(&entry.index);
+                    let mut remaining = 0u32;
+                    for cidx in 0..num_chunks {
+                        if done_map.map(|m| m.contains_key(&cidx)).unwrap_or(false) {
+                            let csize = chunk_byte_len(entry.size, cidx);
+                            bytes_received += csize;
+                            resumed_bytes += csize;
+                            received_chunk_keys.insert(ChunkKey {
+                                file_index: entry.index,
+                                chunk_index: cidx,
+                            });
+                        } else {
+                            remaining += 1;
+                        }
+                    }
+                    if remaining == 0 {
+                        entries_completed += 1;
+                    } else {
+                        large_chunks_remaining.insert(entry.index, remaining);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
-    // Receive data streams concurrently while listening for FileSeal / SessionCommit / Cancel on control stream
-    let (data_tx, mut data_rx) = mpsc::channel::<IncomingDataUnit>(32);
+    emit_progress(
+        &progress_tx,
+        offer.transfer_id,
+        TransferPhase::Transferring,
+        bytes_received,
+        offer.total_bytes,
+        entries_completed,
+        offer.total_entries,
+        0,
+        started,
+    );
 
-    let mut accept_tasks = Vec::new();
+    // Receive data streams concurrently while listening for FileSeal / SessionCommit / Cancel on control stream
+    let (data_tx, mut data_rx) = mpsc::channel::<IncomingDataEvent>(32);
+
+    let mut accept_handles = Vec::new();
     for path in link.live_paths() {
         let conn = path.connection.clone();
         let tx = data_tx.clone();
-        accept_tasks.push(tokio::spawn(async move {
+        accept_handles.push(tokio::spawn(async move {
             while let Ok(mut uni) = conn.accept_uni().await {
                 let tx_inner = tx.clone();
                 tokio::spawn(async move {
-                    if let Ok(Some(unit)) = read_incoming_data_stream(&mut uni).await {
-                        let _ = tx_inner.send(unit).await;
+                    match read_incoming_data_stream(&mut uni).await {
+                        Ok(Some(unit)) => {
+                            let _ = tx_inner.send(IncomingDataEvent::Unit(unit)).await;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            let _ = tx_inner
+                                .send(IncomingDataEvent::StreamError(e.to_string()))
+                                .await;
+                        }
                     }
                 });
             }
         }));
     }
+    let _accept_guard = AbortOnDrop(accept_handles);
     drop(data_tx);
 
     let mut received_text = String::new();
-    let mut bytes_received: u64 = 0;
     let mut pending_seals: BTreeMap<u32, FileSeal> = BTreeMap::new();
     let mut commit_requested = false;
+
+    let stall_sleep = tokio::time::sleep(TRANSFER_STALL_TIMEOUT);
+    tokio::pin!(stall_sleep);
 
     loop {
         if commit_requested && data_rx.is_empty() {
@@ -1022,25 +1410,50 @@ pub async fn receive_transfer_session(
                     let ok = st.verify_file_seal(*fidx, seal.chunk_count, seal.hashlist_root)?;
                     if !ok {
                         info!(file_index = fidx, "FileSeal mismatch; requesting FileHashList");
-                        primary
-                            .send_control(&WireFrame::HashListRequest(HashListRequest {
+                        with_timeout(
+                            CONTROL_IO_TIMEOUT,
+                            "sending HashListRequest",
+                            primary.send_control(&WireFrame::HashListRequest(HashListRequest {
                                 transfer_id: offer.transfer_id,
                                 file_index: *fidx,
-                            }))
-                            .await?;
+                            })),
+                        )
+                        .await?;
                     }
                 }
             }
 
-            for t in accept_tasks {
-                t.abort();
-            }
+            emit_progress(
+                &progress_tx,
+                offer.transfer_id,
+                TransferPhase::Committing,
+                bytes_received.min(offer.total_bytes),
+                offer.total_bytes,
+                entries_completed.min(offer.total_entries),
+                offer.total_entries,
+                bytes_received.saturating_sub(resumed_bytes),
+                started,
+            );
 
             if let Some(st) = storage_opt.take() {
                 let ack = st.commit()?;
-                primary
-                    .send_control(&WireFrame::SessionCommitAck(ack.clone()))
-                    .await?;
+                with_timeout(
+                    CONTROL_IO_TIMEOUT,
+                    "sending SessionCommitAck",
+                    primary.send_control(&WireFrame::SessionCommitAck(ack.clone())),
+                )
+                .await?;
+                emit_progress(
+                    &progress_tx,
+                    offer.transfer_id,
+                    TransferPhase::Committing,
+                    offer.total_bytes,
+                    offer.total_bytes,
+                    offer.total_entries,
+                    offer.total_entries,
+                    bytes_received.saturating_sub(resumed_bytes),
+                    started,
+                );
                 return Ok(ReceiveOutcome::FilesCommitted(ack));
             } else {
                 let ack = SessionCommitAck {
@@ -1049,9 +1462,12 @@ pub async fn receive_transfer_session(
                     rejected_total: 0,
                     rejected: Vec::new(),
                 };
-                primary
-                    .send_control(&WireFrame::SessionCommitAck(ack))
-                    .await?;
+                with_timeout(
+                    CONTROL_IO_TIMEOUT,
+                    "sending SessionCommitAck",
+                    primary.send_control(&WireFrame::SessionCommitAck(ack)),
+                )
+                .await?;
                 return Ok(ReceiveOutcome::TextReceived {
                     transfer_id: offer.transfer_id,
                     kind: offer.kind,
@@ -1062,78 +1478,130 @@ pub async fn receive_transfer_session(
 
         tokio::select! {
             biased;
-            Some(unit) = data_rx.recv() => {
-                match unit {
-                    IncomingDataUnit::Arena { header, payload } => {
-                        let actual_hash = *blake3::hash(&payload).as_bytes();
-                        let verified = actual_hash == header.batch_hash;
-                        if verified {
-                            if is_text {
-                                if let Some(first) = header.entries.first() {
-                                    let s = first.offset as usize;
-                                    let e = s + first.len as usize;
-                                    if e <= payload.len() {
-                                        received_text = String::from_utf8_lossy(&payload[s..e]).into_owned();
+            ev_opt = data_rx.recv() => {
+                match ev_opt {
+                    Some(IncomingDataEvent::Unit(unit)) => {
+                        stall_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + TRANSFER_STALL_TIMEOUT);
+                        match unit {
+                            IncomingDataUnit::Arena { header, payload } => {
+                                let actual_hash = *blake3::hash(&payload).as_bytes();
+                                let verified = actual_hash == header.batch_hash;
+                                if verified {
+                                    if is_text {
+                                        if let Some(first) = header.entries.first() {
+                                            let s = first.offset as usize;
+                                            let e = s + first.len as usize;
+                                            if e <= payload.len() {
+                                                received_text = String::from_utf8_lossy(&payload[s..e]).into_owned();
+                                            }
+                                        }
+                                    } else if let Some(ref mut st) = storage_opt {
+                                        let slices: Vec<(u32, &[u8])> = header.entries.iter().map(|e| {
+                                            let s = e.offset as usize;
+                                            let end = s + e.len as usize;
+                                            (e.file_index, &payload[s..end])
+                                        }).collect();
+                                        st.write_verified_arena(&slices)?;
+                                    }
+                                    bytes_received += payload.len() as u64;
+                                    entries_completed += header.entries.len() as u64;
+                                    emit_progress(
+                                        &progress_tx,
+                                        offer.transfer_id,
+                                        TransferPhase::Transferring,
+                                        bytes_received,
+                                        offer.total_bytes,
+                                        entries_completed,
+                                        offer.total_entries,
+                                        bytes_received.saturating_sub(resumed_bytes),
+                                        started,
+                                    );
+                                }
+                                with_timeout(
+                                    CONTROL_IO_TIMEOUT,
+                                    "sending ArenaAck",
+                                    primary.send_control(&WireFrame::ArenaAck(ArenaAck {
+                                        transfer_id: offer.transfer_id,
+                                        arena_seq: header.arena_seq,
+                                        verified,
+                                    })),
+                                )
+                                .await?;
+                            }
+                            IncomingDataUnit::Chunk { header, payload } => {
+                                let actual_hash = *blake3::hash(&payload).as_bytes();
+                                let verified = actual_hash == header.chunk_hash;
+                                if verified {
+                                    if let Some(ref mut st) = storage_opt {
+                                        st.write_verified_chunk(
+                                            header.file_index,
+                                            header.chunk_index,
+                                            header.chunk_hash,
+                                            &payload,
+                                        )?;
+                                    }
+                                    let key = ChunkKey {
+                                        file_index: header.file_index,
+                                        chunk_index: header.chunk_index,
+                                    };
+                                    if received_chunk_keys.insert(key) {
+                                        bytes_received += payload.len() as u64;
+                                        if let Some(rem) = large_chunks_remaining.get_mut(&header.file_index) {
+                                            *rem = rem.saturating_sub(1);
+                                            if *rem == 0 {
+                                                entries_completed += 1;
+                                            }
+                                        }
+                                        emit_progress(
+                                            &progress_tx,
+                                            offer.transfer_id,
+                                            TransferPhase::Transferring,
+                                            bytes_received,
+                                            offer.total_bytes,
+                                            entries_completed,
+                                            offer.total_entries,
+                                            bytes_received.saturating_sub(resumed_bytes),
+                                            started,
+                                        );
                                     }
                                 }
-                            } else if let Some(ref mut st) = storage_opt {
-                                let slices: Vec<(u32, &[u8])> = header.entries.iter().map(|e| {
-                                    let s = e.offset as usize;
-                                    let end = s + e.len as usize;
-                                    (e.file_index, &payload[s..end])
-                                }).collect();
-                                st.write_verified_arena(&slices)?;
+                                with_timeout(
+                                    CONTROL_IO_TIMEOUT,
+                                    "sending ChunkAck",
+                                    primary.send_control(&WireFrame::ChunkAck(ChunkAck {
+                                        transfer_id: offer.transfer_id,
+                                        file_index: header.file_index,
+                                        chunk_index: header.chunk_index,
+                                        verified,
+                                    })),
+                                )
+                                .await?;
                             }
-                            bytes_received += payload.len() as u64;
-                            emit_progress(
-                                &progress_tx,
-                                offer.transfer_id,
-                                bytes_received,
-                                offer.total_bytes,
-                                header.entries.len() as u64,
-                                offer.total_entries,
-                                started,
-                            );
                         }
-                        primary.send_control(&WireFrame::ArenaAck(ArenaAck {
-                            transfer_id: offer.transfer_id,
-                            arena_seq: header.arena_seq,
-                            verified,
-                        })).await?;
                     }
-                    IncomingDataUnit::Chunk { header, payload } => {
-                        let actual_hash = *blake3::hash(&payload).as_bytes();
-                        let verified = actual_hash == header.chunk_hash;
-                        if verified {
-                            if let Some(ref mut st) = storage_opt {
-                                st.write_verified_chunk(
-                                    header.file_index,
-                                    header.chunk_index,
-                                    header.chunk_hash,
-                                    &payload,
-                                )?;
-                            }
-                            bytes_received += payload.len() as u64;
-                            emit_progress(
-                                &progress_tx,
-                                offer.transfer_id,
-                                bytes_received,
-                                offer.total_bytes,
-                                0,
-                                offer.total_entries,
-                                started,
-                            );
+                    Some(IncomingDataEvent::StreamError(msg)) => {
+                        if !commit_requested {
+                            return Err(TransportError::Io(std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                format!("incoming data stream interrupted: {msg}"),
+                            )));
                         }
-                        primary.send_control(&WireFrame::ChunkAck(ChunkAck {
-                            transfer_id: offer.transfer_id,
-                            file_index: header.file_index,
-                            chunk_index: header.chunk_index,
-                            verified,
-                        })).await?;
+                    }
+                    None => {
+                        if !commit_requested {
+                            return Err(TransportError::Proto(
+                                nearlane_proto::ProtoError::UnexpectedEof,
+                            ));
+                        }
                     }
                 }
             }
             ctrl_frame = primary.recv_control(), if !commit_requested => {
+                stall_sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + TRANSFER_STALL_TIMEOUT);
                 match ctrl_frame? {
                     Some(WireFrame::FileSeal(seal)) => {
                         pending_seals.insert(seal.file_index, seal);
@@ -1142,9 +1610,6 @@ pub async fn receive_transfer_session(
                         commit_requested = true;
                     }
                     Some(WireFrame::Cancel(Cancel { reason, .. })) => {
-                        for t in accept_tasks {
-                            t.abort();
-                        }
                         if reason == nearlane_proto::cancel_reason::USER_CANCELLED {
                             if let Some(st) = storage_opt.take() {
                                 let _ = st.discard_on_user_cancel();
@@ -1153,22 +1618,27 @@ pub async fn receive_transfer_session(
                         return Err(TransportError::Cancelled { reason });
                     }
                     Some(WireFrame::Error(e)) => {
-                        for t in accept_tasks {
-                            t.abort();
-                        }
                         return Err(TransportError::RemoteError { code: e.code, detail: e.detail });
                     }
                     Some(WireFrame::PathDown(_)) | Some(WireFrame::Heartbeat(_)) => {}
                     _ => {
-                        for t in accept_tasks {
-                            t.abort();
-                        }
                         return Err(TransportError::Proto(nearlane_proto::ProtoError::UnexpectedEof));
                     }
                 }
             }
+            () = &mut stall_sleep, if !commit_requested => {
+                return Err(TransportError::Timeout(format!(
+                    "no transfer data received from sender for {}s",
+                    TRANSFER_STALL_TIMEOUT.as_secs()
+                )));
+            }
         }
     }
+}
+
+enum IncomingDataEvent {
+    Unit(IncomingDataUnit),
+    StreamError(String),
 }
 
 enum IncomingDataUnit {
@@ -1350,14 +1820,124 @@ mod tests {
 
         let tid = [0x99u8; 16];
         let prepared = prepare_files_for_send(tid, &[src_dir.clone()], false, None).unwrap();
-        let send_res = send_transfer_session(&link, &prepared, None).await.unwrap();
+        let (ptx, mut prx) = mpsc::unbounded_channel();
+        let send_res = send_transfer_session(&link, &prepared, Some(ptx)).await.unwrap();
         link.close_all(b"done");
         let recv_res = srv_task.await.unwrap();
+
+        let mut progress_events = Vec::new();
+        while let Ok(ev) = prx.try_recv() {
+            progress_events.push(ev);
+        }
+        assert!(
+            progress_events.iter().any(|e| e.bytes_transferred == prepared.total_bytes),
+            "sender must emit progress up to 100%"
+        );
 
         assert_eq!(send_res.ack.committed_entries, 5); // src, sub, hello.txt, note.md, big.bin
         assert!(matches!(recv_res, ReceiveOutcome::FilesCommitted(_)));
         assert_eq!(fs::read(dst_dir.join("src/hello.txt")).unwrap(), b"hello nearlane");
         assert_eq!(fs::read(dst_dir.join("src/sub/note.md")).unwrap(), b"# Nested file");
         assert_eq!(fs::read(dst_dir.join("src/big.bin")).unwrap(), large_data);
+    }
+
+    #[tokio::test]
+    async fn receiver_storage_error_notifies_sender_promptly() {
+        let tmp = TempDir::new().unwrap();
+        let src_file = tmp.path().join("sample.bin");
+        let data: Vec<u8> = vec![0x42u8; 5 * 1024 * 1024];
+        fs::write(&src_file, &data).unwrap();
+        // Use a regular file path as dest_root so ReceiveStorageSession::open_or_resume fails with Io error!
+        let bad_dest = tmp.path().join("not-a-dir");
+        fs::write(&bad_dest, b"file").unwrap();
+
+        let srv_key = Arc::new(SoftwareIdentityKey::generate(KeyStorageKind::EphemeralMemory));
+        let cli_key = Arc::new(SoftwareIdentityKey::generate(KeyStorageKind::EphemeralMemory));
+        let tuning = EndpointTuning::default();
+
+        let server = create_server_endpoint(
+            "127.0.0.1:0".parse().unwrap(),
+            srv_key.clone(),
+            "Receiver",
+            TrustPolicy::PinExact(cli_key.spki_hash()),
+            vec![nearlane_proto::ALPN_TRANSFER.to_vec()],
+            &tuning,
+        )
+        .unwrap();
+        let srv_addr = server.local_addr().unwrap();
+
+        let client = create_client_endpoint(
+            Some("127.0.0.1:0".parse().unwrap()),
+            cli_key.clone(),
+            "Sender",
+            TrustPolicy::PinExact(srv_key.spki_hash()),
+            vec![nearlane_proto::ALPN_TRANSFER.to_vec()],
+            &tuning,
+        )
+        .unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            let incoming = server.accept().await.unwrap();
+            let conn = incoming.await.unwrap();
+            let (link, _) = MultiPathLink::accept_primary(
+                conn,
+                "Receiver".into(),
+                nearlane_proto::caps::DEFAULT_V1,
+                "lo".into(),
+            )
+            .await
+            .unwrap();
+            let WireFrame::SessionOffer(offer) =
+                link.primary_path().unwrap().recv_control().await.unwrap().unwrap()
+            else {
+                panic!("expected offer");
+            };
+            let res = receive_transfer_session(
+                &link,
+                offer,
+                OfferDecision::Accept {
+                    dest_root: bad_dest,
+                    private_staging_base: None,
+                    target_mode: StorageTargetMode::NativeAtomic,
+                    conflict_policy: ConflictPolicy::AutoRename,
+                    security_policy: SecurityMetadataPolicy::fleet_default(),
+                    space_reserve_bytes: 0,
+                },
+                None,
+            )
+            .await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                link.primary_path().unwrap().connection.closed(),
+            )
+            .await;
+            res
+        });
+
+        let conn = client.connect(srv_addr, "nearlane.local").unwrap().await.unwrap();
+        let link = MultiPathLink::initiate_primary(
+            conn,
+            "Sender".into(),
+            nearlane_proto::caps::DEFAULT_V1,
+            "lo".into(),
+        )
+        .await
+        .unwrap();
+
+        let prepared = prepare_files_for_send([0x77u8; 16], &[src_file], false, None).unwrap();
+        let send_res = tokio::time::timeout(
+            Duration::from_secs(5),
+            send_transfer_session(&link, &prepared, None),
+        )
+        .await
+        .expect("sender must NOT hang when receiver fails");
+        link.close_all(b"err");
+
+        assert!(
+            matches!(send_res, Err(TransportError::RemoteError { code: error_code::STORAGE_FAILED, .. })),
+            "expected RemoteError(STORAGE_FAILED), got {send_res:?}"
+        );
+        let recv_res = srv_task.await.unwrap();
+        assert!(recv_res.is_err());
     }
 }

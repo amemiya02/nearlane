@@ -93,6 +93,8 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Show active and recently finished/failed transfers with progress
+    Transfers,
     /// Change discovery visibility mode
     Visibility { mode: VisibilityArg },
     /// Run Link Doctor diagnostics
@@ -240,6 +242,7 @@ async fn main() -> Result<()> {
             QueueCmd::Cancel { queue_id } => IpcRequest::QueueCancel { queue_id },
         },
         Command::History { limit } => IpcRequest::History { limit },
+        Command::Transfers => IpcRequest::Transfers,
         Command::Visibility { mode } => IpcRequest::SetVisibility {
             mode: match mode {
                 VisibilityArg::Everyone => VisibilityMode::Everyone,
@@ -441,6 +444,36 @@ fn render_human(l10n: &Localizer, resp: IpcResponse) -> Result<()> {
             } else {
                 for item in items {
                     println!("[{}] {} — {}", item.kind, item.peer_name, item.text);
+                }
+            }
+        }
+        IpcResponse::Transfers(items) => {
+            if items.is_empty() {
+                println!("(no active transfers)");
+            } else {
+                for t in items {
+                    let pct = if t.total_bytes > 0 {
+                        (t.bytes_transferred as f64 * 100.0 / t.total_bytes as f64).min(100.0)
+                    } else if t.status == "completed" {
+                        100.0
+                    } else {
+                        0.0
+                    };
+                    let err_suffix = t
+                        .error_message
+                        .as_deref()
+                        .map(|e| format!(" | error: {e}"))
+                        .unwrap_or_default();
+                    println!(
+                        "[{}][{}] {} — {:.1}% ({} / {}, {}/s){err_suffix}",
+                        t.direction,
+                        t.status,
+                        t.peer_name,
+                        pct,
+                        format_binary_bytes(t.bytes_transferred),
+                        format_binary_bytes(t.total_bytes),
+                        format_binary_bytes(t.speed_bytes_per_sec)
+                    );
                 }
             }
         }

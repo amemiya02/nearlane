@@ -76,6 +76,16 @@ fn classify_interface(name: &str, is_loopback: bool) -> InterfaceKind {
         || lower.starts_with("tailscale")
         || lower.starts_with("ppp")
         || lower.starts_with("ipsec")
+        || lower.contains("wintun")
+        || lower.contains("wireguard")
+        || lower.contains("zerotier")
+        || lower.contains("openvpn")
+        || lower.contains("tap-windows")
+        || lower.contains("anyconnect")
+        || lower.contains("clash")
+        || lower.contains("mihomo")
+        || lower.contains("sing-box")
+        || lower.contains("vpn")
     {
         return InterfaceKind::Vpn;
     }
@@ -86,6 +96,15 @@ fn classify_interface(name: &str, is_loopback: bool) -> InterfaceKind {
         || lower.starts_with("vboxnet")
         || lower.starts_with("vmenet")
         || lower.starts_with("br-")
+        || lower.contains("vmware")
+        || lower.contains("vmnet")
+        || lower.contains("virtualbox")
+        || lower.contains("vbox")
+        || lower.contains("vethernet")
+        || lower.contains("hyper-v")
+        || lower.contains("wsl")
+        || lower.contains("parallels")
+        || lower.contains("virtual")
     {
         return InterfaceKind::VirtualMachine;
     }
@@ -95,10 +114,23 @@ fn classify_interface(name: &str, is_loopback: bool) -> InterfaceKind {
     if lower.starts_with("usb") || lower.starts_with("rndis") || lower.starts_with("ncm") {
         return InterfaceKind::UsbTethering;
     }
-    if lower.starts_with("wl") || lower.starts_with("awdl") || lower == "en0" {
+    if lower.starts_with("wl")
+        || lower.starts_with("awdl")
+        || lower == "en0"
+        || lower.contains("wi-fi")
+        || lower.contains("wifi")
+        || lower.contains("wlan")
+        || name.contains("无线")
+    {
         return InterfaceKind::Wifi;
     }
-    if lower.starts_with("eth") || lower.starts_with("en") || lower.starts_with("eno") || lower.starts_with("enp") {
+    if lower.starts_with("eth")
+        || lower.starts_with("en")
+        || lower.starts_with("eno")
+        || lower.starts_with("enp")
+        || lower.contains("ethernet")
+        || name.contains("以太网")
+    {
         return InterfaceKind::Wired;
     }
     InterfaceKind::Other
@@ -198,5 +230,29 @@ mod tests {
         assert!(!is_local_or_private_ip("8.8.8.8".parse().unwrap()));
         assert!(!is_local_or_private_ip("1.1.1.1".parse().unwrap()));
         assert!(!is_local_or_private_ip("2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    #[test]
+    fn windows_vm_and_lan_interface_classification() {
+        assert_eq!(
+            classify_interface("VMware Network Adapter VMnet1", false),
+            InterfaceKind::VirtualMachine
+        );
+        assert_eq!(
+            classify_interface("vEthernet (WSL (Hyper-V firewall))", false),
+            InterfaceKind::VirtualMachine
+        );
+        assert_eq!(
+            classify_interface("WLAN", false),
+            InterfaceKind::Wifi
+        );
+        assert_eq!(
+            classify_interface("Ethernet", false),
+            InterfaceKind::Wired
+        );
+        assert_eq!(
+            classify_interface("WireGuard Tunnel", false),
+            InterfaceKind::Vpn
+        );
     }
 }

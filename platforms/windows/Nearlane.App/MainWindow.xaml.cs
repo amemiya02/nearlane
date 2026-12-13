@@ -24,7 +24,8 @@ namespace Nearlane.App;
 /// Nearlane WinUI 3 main window (self-contained Windows 10/11 desktop app).
 /// Automatically launches bundled `nearlaned.exe`, supports 4-category sending
 /// (Files / Folder / Text / Clipboard), drag-and-drop, staged selection queue,
-/// incoming 6-digit SAS Guest approval, received text/clipboard inbox, and manual GitHub update checks.
+/// real-time send/receive progress and error cards, incoming 6-digit SAS Guest approval,
+/// received text/clipboard inbox, and manual GitHub update checks.
 /// </summary>
 public sealed partial class MainWindow : Window
 {
@@ -58,19 +59,34 @@ public sealed partial class MainWindow : Window
         string Kind,
         string Text);
 
+    private sealed record TransferInfo(
+        string TransferIdHex,
+        string Direction,
+        string PeerName,
+        List<string> ItemNames,
+        string Status,
+        long BytesTransferred,
+        long TotalBytes,
+        long EntriesCompleted,
+        long TotalEntries,
+        long SpeedBytesPerSec,
+        string? ErrorMessage);
+
     private readonly List<StagedSendItem> _staged = [];
     private readonly List<PeerInfo> _peers = [];
+    private readonly Dictionary<string, string> _notifiedTransferStates = [];
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _pollTimer;
     private Process? _managedDaemon;
     private string _primaryLanAddress = "";
     private bool _suppressVisibilityEvent;
     private bool _refreshInFlight;
+    private bool _hasActiveTransfers;
 
     public MainWindow()
     {
         InitializeComponent();
 
-        AppWindow.Resize(new SizeInt32(980, 720));
+        AppWindow.Resize(new SizeInt32(940, 740));
         var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "Nearlane.ico");
         if (File.Exists(iconPath))
         {
@@ -81,11 +97,10 @@ public sealed partial class MainWindow : Window
             SystemBackdrop = new MicaBackdrop();
         }
 
-        NavView.ItemInvoked += OnNavItemInvoked;
         Closed += OnWindowClosed;
 
         _pollTimer = DispatcherQueue.CreateTimer();
-        _pollTimer.Interval = TimeSpan.FromSeconds(2.5);
+        _pollTimer.Interval = TimeSpan.FromSeconds(2.0);
         _pollTimer.Tick += async (_, _) => await RefreshAllAsync();
 
         _ = InitializeLifecycleAsync();
@@ -178,14 +193,62 @@ public sealed partial class MainWindow : Window
         return null;
     }
 
+    private static string? ExtractPrimaryIpFromDoctor(string doctorRaw)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(doctorRaw);
+            if (doc.RootElement.TryGetProperty("kind", out var kind) && kind.GetString() == "Doctor" &&
+                doc.RootElement.TryGetProperty("data", out var data) &&
+                data.TryGetProperty("interfaces", out var ifaces) && ifaces.ValueKind == JsonValueKind.Array)
+            {
+                string? fallback = null;
+                foreach (var iface in ifaces.EnumerateArray())
+                {
+                    var ip = iface.TryGetProperty("ip", out var ipEl) ? ipEl.GetString() : null;
+                    if (string.IsNullOrEmpty(ip)) continue;
+                    var isLinkLocal = iface.TryGetProperty("is_link_local_v6", out var ll) && ll.GetBoolean();
+                    if (!isLinkLocal && !ip.Contains(':'))
+                    {
+                        return ip;
+                    }
+                    if (!isLinkLocal && fallback is null)
+                    {
+                        fallback = $"[{ip}]";
+                    }
+                }
+                return fallback;
+            }
+        }
+        catch
+        {
+            // Fall back to OS interface enumeration
+        }
+        return null;
+    }
+
+    private static bool IsVirtualOrVpnAdapter(NetworkInterface ni)
+    {
+        var combined = $"{ni.Name} {ni.Description}".ToLowerInvariant();
+        string[] keywords =
+        [
+            "vmware", "vmnet", "virtualbox", "vbox", "hyper-v", "vethernet", "wsl",
+            "virtual", "parallels", "wintun", "wireguard", "tailscale", "zerotier",
+            "openvpn", "tap-windows", "clash", "mihomo", "sing-box", "vpn", "nordlynx"
+        ];
+        return keywords.Any(combined.Contains);
+    }
+
     private static string DetectLanIpv4()
     {
         try
         {
+            string? fallback = null;
             foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
             {
                 if (ni.OperationalStatus != OperationalStatus.Up) continue;
                 if (ni.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel) continue;
+                if (IsVirtualOrVpnAdapter(ni)) continue;
                 foreach (var ua in ni.GetIPProperties().UnicastAddresses)
                 {
                     if (ua.Address.AddressFamily == AddressFamily.InterNetwork)
@@ -193,11 +256,16 @@ public sealed partial class MainWindow : Window
                         var ip = ua.Address.ToString();
                         if (!ip.StartsWith("127.") && !ip.StartsWith("169.254."))
                         {
-                            return ip;
+                            if (ni.NetworkInterfaceType is NetworkInterfaceType.Ethernet or NetworkInterfaceType.Wireless80211)
+                            {
+                                return ip;
+                            }
+                            fallback ??= ip;
                         }
                     }
                 }
             }
+            if (fallback is not null) return fallback;
         }
         catch
         {
@@ -213,18 +281,61 @@ public sealed partial class MainWindow : Window
 
     private static string FormatBytes(long bytes)
     {
-        double d = bytes;
+        double d = Math.Max(0, bytes);
         if (d >= 1024 * 1024 * 1024) return $"{d / (1024 * 1024 * 1024):F2} GiB";
         if (d >= 1024 * 1024) return $"{d / (1024 * 1024):F2} MiB";
         if (d >= 1024) return $"{d / 1024:F1} KiB";
         return $"{bytes} B";
     }
 
+    private static string ExtractIpcErrorMessage(string raw)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            if (doc.RootElement.TryGetProperty("kind", out var kind) && kind.GetString() == "Error" &&
+                doc.RootElement.TryGetProperty("data", out var data) &&
+                data.TryGetProperty("message", out var msg))
+            {
+                return msg.GetString() ?? raw;
+            }
+        }
+        catch
+        {
+            // Return raw fallback
+        }
+        return raw;
+    }
+
+    private static bool IsActiveTransferStatus(string status) =>
+        status is "connecting" or "waiting_approval" or "transferring" or "committing";
+
+    private static string FormatTransferStatusLabel(string status) => status switch
+    {
+        "connecting" => "Connecting / 连接中",
+        "waiting_approval" => "Waiting Approval / 等待对方确认",
+        "transferring" => "Transferring / 传输中",
+        "committing" => "Saving to Disk / 校验落盘中",
+        "completed" => "Completed / 已完成",
+        "failed" => "Failed / 传输失败",
+        "cancelled" => "Cancelled / 已取消",
+        _ => status
+    };
+
     private void ShowBanner(string message, InfoBarSeverity severity = InfoBarSeverity.Informational)
     {
         FeedbackBar.Message = message;
         FeedbackBar.Severity = severity;
         FeedbackBar.IsOpen = true;
+    }
+
+    private void UpdatePollCadence(bool fast)
+    {
+        var desired = fast ? TimeSpan.FromMilliseconds(500) : TimeSpan.FromSeconds(2.0);
+        if (_pollTimer.Interval != desired)
+        {
+            _pollTimer.Interval = desired;
+        }
     }
 
     private static string WriteJsonRequest(string method, Action<Utf8JsonWriter>? writeParams = null)
@@ -252,17 +363,20 @@ public sealed partial class MainWindow : Window
         _refreshInFlight = true;
         try
         {
-            var (statusRaw, peersRaw, offersRaw, textsRaw) = await Task.Run(() =>
+            var (statusRaw, peersRaw, offersRaw, textsRaw, transfersRaw, doctorRaw) = await Task.Run(() =>
             {
                 var s = NearlaneIpcNative.CallJson("""{"method":"Status"}""");
                 var p = NearlaneIpcNative.CallJson("""{"method":"ListPeers"}""");
                 var g = NearlaneIpcNative.CallJson("""{"method":"GuestList"}""");
                 var t = NearlaneIpcNative.CallJson("""{"method":"RecentTexts"}""");
-                return (s, p, g, t);
+                var tr = NearlaneIpcNative.CallJson("""{"method":"Transfers"}""");
+                var d = NearlaneIpcNative.CallJson("""{"method":"LinkDoctor"}""");
+                return (s, p, g, t, tr, d);
             });
 
-            ApplyStatus(statusRaw);
+            ApplyStatus(statusRaw, doctorRaw);
             ApplyGuestOffers(offersRaw);
+            ApplyTransfers(transfersRaw);
             ApplyReceivedTexts(textsRaw);
             ApplyPeers(peersRaw);
         }
@@ -272,7 +386,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void ApplyStatus(string statusRaw)
+    private void ApplyStatus(string statusRaw, string doctorRaw)
     {
         try
         {
@@ -289,7 +403,8 @@ public sealed partial class MainWindow : Window
 
                 HeaderTitle.Text = name;
                 StatusText.Text = $"UDP {port} · QUIC mTLS 1.3 · Fleet {fleet} · ID {shortId}";
-                _primaryLanAddress = $"{DetectLanIpv4()}:{port}";
+                var lanIp = ExtractPrimaryIpFromDoctor(doctorRaw) ?? DetectLanIpv4();
+                _primaryLanAddress = $"{lanIp}:{port}";
                 LanAddrText.Text = $"{_primaryLanAddress} · Save to Downloads\\Nearlane";
 
                 _suppressVisibilityEvent = true;
@@ -310,6 +425,278 @@ public sealed partial class MainWindow : Window
 
         StatusText.Text = "nearlaned offline — click Restart Engine to start local daemon";
         LanAddrText.Text = "";
+    }
+
+    private void ApplyTransfers(string raw)
+    {
+        TransfersList.Children.Clear();
+        var items = new List<TransferInfo>();
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            if (doc.RootElement.TryGetProperty("kind", out var kind) && kind.GetString() == "Transfers" &&
+                doc.RootElement.TryGetProperty("data", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var el in arr.EnumerateArray())
+                {
+                    var names = new List<string>();
+                    if (el.TryGetProperty("item_names", out var nArr) && nArr.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var n in nArr.EnumerateArray())
+                        {
+                            var s = n.GetString();
+                            if (!string.IsNullOrEmpty(s)) names.Add(s);
+                        }
+                    }
+                    items.Add(new TransferInfo(
+                        el.TryGetProperty("transfer_id_hex", out var tid) ? tid.GetString() ?? "" : "",
+                        el.TryGetProperty("direction", out var dir) ? dir.GetString() ?? "receive" : "receive",
+                        el.TryGetProperty("peer_name", out var pn) ? pn.GetString() ?? "Peer" : "Peer",
+                        names,
+                        el.TryGetProperty("status", out var st) ? st.GetString() ?? "transferring" : "transferring",
+                        el.TryGetProperty("bytes_transferred", out var bt) ? bt.GetInt64() : 0,
+                        el.TryGetProperty("total_bytes", out var tb) ? tb.GetInt64() : 0,
+                        el.TryGetProperty("entries_completed", out var ec) ? ec.GetInt64() : 0,
+                        el.TryGetProperty("total_entries", out var te) ? te.GetInt64() : 0,
+                        el.TryGetProperty("speed_bytes_per_sec", out var sp) ? sp.GetInt64() : 0,
+                        el.TryGetProperty("error_message", out var em) && em.ValueKind == JsonValueKind.String ? em.GetString() : null));
+                }
+            }
+        }
+        catch
+        {
+            // Ignore transient parse errors
+        }
+
+        var activeCount = items.Count(t => IsActiveTransferStatus(t.Status));
+        var failedCount = items.Count(t => t.Status == "failed");
+        _hasActiveTransfers = activeCount > 0;
+        UpdatePollCadence(_hasActiveTransfers);
+
+        // Surface automatic InfoBar notifications on newly failed transfers (both send & receive)
+        // and newly completed incoming receives.
+        foreach (var t in items)
+        {
+            if (string.IsNullOrEmpty(t.TransferIdHex)) continue;
+            var prev = _notifiedTransferStates.TryGetValue(t.TransferIdHex, out var p) ? p : null;
+            if (prev != t.Status)
+            {
+                _notifiedTransferStates[t.TransferIdHex] = t.Status;
+                if (t.Status == "failed")
+                {
+                    var dirText = t.Direction == "send" ? "Send to / 发送至" : "Receive from / 接收自";
+                    var errText = string.IsNullOrWhiteSpace(t.ErrorMessage) ? "Connection lost / 连接已断开" : t.ErrorMessage;
+                    ShowBanner($"Transfer failed ({dirText} {t.PeerName}): {errText}", InfoBarSeverity.Error);
+                }
+                else if (t.Status == "completed" && t.Direction == "receive" && prev is not null)
+                {
+                    var label = t.ItemNames.Count > 0 ? string.Join(", ", t.ItemNames) : $"{t.TotalEntries} item(s)";
+                    ShowBanner($"Received {label} ({FormatBytes(t.TotalBytes)}) from {t.PeerName} — saved to Downloads\\Nearlane.", InfoBarSeverity.Success);
+                }
+            }
+        }
+
+        TransfersPanel.Visibility = items.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (items.Count == 0)
+        {
+            TransfersSummaryText.Text = "";
+            return;
+        }
+
+        if (activeCount > 0 && failedCount > 0)
+        {
+            TransfersSummaryText.Text = $"{activeCount} active · {failedCount} failed";
+        }
+        else if (activeCount > 0)
+        {
+            TransfersSummaryText.Text = $"{activeCount} active / 进行中";
+        }
+        else if (failedCount > 0)
+        {
+            TransfersSummaryText.Text = $"{failedCount} failed / 失败";
+        }
+        else
+        {
+            TransfersSummaryText.Text = $"{items.Count} recent";
+        }
+
+        foreach (var t in items)
+        {
+            var isActive = IsActiveTransferStatus(t.Status);
+            var isFailed = t.Status == "failed";
+            var isCompleted = t.Status == "completed";
+            var isSend = t.Direction == "send";
+
+            var cardStack = new StackPanel { Spacing = 8, Padding = new Thickness(14, 12, 14, 12) };
+
+            // Top row: icon + title + status badge + actions
+            var topGrid = new Grid { ColumnSpacing = 10 };
+            topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var iconColor = isFailed
+                ? Windows.UI.Color.FromArgb(255, 196, 43, 28)
+                : isCompleted
+                    ? Windows.UI.Color.FromArgb(255, 16, 124, 16)
+                    : Windows.UI.Color.FromArgb(255, 217, 59, 24);
+            var icon = new FontIcon
+            {
+                Glyph = isSend ? "\uE898" : "\uE896",
+                FontSize = 18,
+                Foreground = new SolidColorBrush(iconColor),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            topGrid.Children.Add(icon);
+
+            var dirHeading = (isSend, isActive, isCompleted) switch
+            {
+                (true, true, _) => $"Sending → {t.PeerName}",
+                (false, true, _) => $"Receiving ← {t.PeerName}",
+                (true, false, true) => $"Sent → {t.PeerName}",
+                (false, false, true) => $"Received ← {t.PeerName}",
+                (true, false, false) => $"Send → {t.PeerName}",
+                (false, false, false) => $"Receive ← {t.PeerName}"
+            };
+            var titlePanel = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+            titlePanel.Children.Add(new TextBlock
+            {
+                Text = dirHeading,
+                FontWeight = FontWeights.SemiBold
+            });
+            var namesText = t.ItemNames.Count > 0
+                ? string.Join(", ", t.ItemNames)
+                : $"{t.TotalEntries} item(s)";
+            titlePanel.Children.Add(new TextBlock
+            {
+                Text = namesText,
+                FontSize = 12,
+                Opacity = 0.78,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            Grid.SetColumn(titlePanel, 1);
+            topGrid.Children.Add(titlePanel);
+
+            var statusColor = isFailed
+                ? Windows.UI.Color.FromArgb(255, 196, 43, 28)
+                : isCompleted
+                    ? Windows.UI.Color.FromArgb(255, 16, 124, 16)
+                    : Windows.UI.Color.FromArgb(255, 217, 59, 24);
+            var statusPill = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(9, 3, 9, 3),
+                VerticalAlignment = VerticalAlignment.Center,
+                Background = new SolidColorBrush(Windows.UI.Color.FromArgb(30, statusColor.R, statusColor.G, statusColor.B)),
+                Child = new TextBlock
+                {
+                    Text = FormatTransferStatusLabel(t.Status),
+                    FontSize = 12,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = new SolidColorBrush(statusColor)
+                }
+            };
+            Grid.SetColumn(statusPill, 2);
+            topGrid.Children.Add(statusPill);
+
+            if (!isActive)
+            {
+                var actionRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+                if (isCompleted && !isSend)
+                {
+                    var openBtn = new Button { Content = "Open Folder / 打开" };
+                    openBtn.Click += (_, _) => OpenReceiveFolder();
+                    actionRow.Children.Add(openBtn);
+                }
+                var dismissBtn = new Button { Content = "Dismiss / 关闭" };
+                dismissBtn.Click += async (_, _) =>
+                {
+                    var req = WriteJsonRequest("DismissTransfer", w => w.WriteString("transfer_id_hex", t.TransferIdHex));
+                    await Task.Run(() => NearlaneIpcNative.CallJson(req));
+                    await RefreshAllAsync();
+                };
+                actionRow.Children.Add(dismissBtn);
+                Grid.SetColumn(actionRow, 3);
+                topGrid.Children.Add(actionRow);
+            }
+
+            cardStack.Children.Add(topGrid);
+
+            // Progress bar
+            double pct = t.TotalBytes > 0
+                ? Math.Clamp((double)t.BytesTransferred * 100.0 / t.TotalBytes, 0.0, 100.0)
+                : (isCompleted ? 100.0 : 0.0);
+            var isIndeterminate = t.Status is "connecting" or "waiting_approval" or "committing"
+                || (t.Status == "transferring" && t.TotalBytes == 0);
+
+            var progressBar = new ProgressBar
+            {
+                Minimum = 0,
+                Maximum = 100,
+                Value = pct,
+                IsIndeterminate = isIndeterminate,
+                ShowError = isFailed
+            };
+            cardStack.Children.Add(progressBar);
+
+            // Metrics line
+            var metrics = t.Status switch
+            {
+                "connecting" => $"Establishing QUIC mTLS 1.3 connection to {t.PeerName}… / 正在建立加密连接…",
+                "waiting_approval" => $"Waiting for {t.PeerName} to accept… ({FormatBytes(t.TotalBytes)}) / 等待对方确认接收…",
+                "committing" => $"100% · {FormatBytes(t.TotalBytes)} · Verifying & syncing to disk… / 正在校验并写入磁盘…",
+                "completed" => t.SpeedBytesPerSec > 0
+                    ? $"100% · {FormatBytes(t.TotalBytes)} · {FormatBytes(t.SpeedBytesPerSec)}/s"
+                    : $"100% · {FormatBytes(t.TotalBytes)}",
+                _ => t.SpeedBytesPerSec > 0
+                    ? $"{pct:F1}% · {FormatBytes(t.BytesTransferred)} / {FormatBytes(t.TotalBytes)} · {FormatBytes(t.SpeedBytesPerSec)}/s"
+                    : $"{pct:F1}% · {FormatBytes(t.BytesTransferred)} / {FormatBytes(t.TotalBytes)}"
+            };
+            cardStack.Children.Add(new TextBlock
+            {
+                Text = metrics,
+                FontFamily = new FontFamily("Consolas"),
+                FontSize = 12,
+                Opacity = 0.82
+            });
+
+            // Explicit error details block if failed
+            if (!string.IsNullOrWhiteSpace(t.ErrorMessage))
+            {
+                cardStack.Children.Add(new Border
+                {
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(10, 6, 10, 6),
+                    Background = new SolidColorBrush(Windows.UI.Color.FromArgb(24, 196, 43, 28)),
+                    Child = new TextBlock
+                    {
+                        Text = t.ErrorMessage,
+                        Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 196, 43, 28)),
+                        FontSize = 12,
+                        TextWrapping = TextWrapping.Wrap,
+                        IsTextSelectionEnabled = true
+                    }
+                });
+            }
+
+            var borderBrush = isFailed
+                ? new SolidColorBrush(Windows.UI.Color.FromArgb(190, 196, 43, 28))
+                : isActive
+                    ? new SolidColorBrush(Windows.UI.Color.FromArgb(170, 217, 59, 24))
+                    : isCompleted
+                        ? new SolidColorBrush(Windows.UI.Color.FromArgb(140, 16, 124, 16))
+                        : TryThemeBrush("CardStrokeColorDefaultBrush");
+
+            TransfersList.Children.Add(new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                BorderThickness = new Thickness(isActive || isFailed ? 1.5 : 1),
+                BorderBrush = borderBrush,
+                Background = TryThemeBrush("CardBackgroundFillColorDefaultBrush"),
+                Child = cardStack
+            });
+        }
     }
 
     private void ApplyGuestOffers(string raw)
@@ -373,7 +760,8 @@ public sealed partial class MainWindow : Window
                     w.WriteBoolean("block_peer", false);
                 });
                 await Task.Run(() => NearlaneIpcNative.CallJson(req));
-                ShowBanner($"Accepted transfer from {offer.PeerName} (saved to Downloads\\Nearlane).", InfoBarSeverity.Success);
+                UpdatePollCadence(fast: true);
+                ShowBanner($"Accepted transfer from {offer.PeerName}. Receiving… / 已接受传输，正在接收…", InfoBarSeverity.Informational);
                 await RefreshAllAsync();
             };
             var declineBtn = new Button { Content = "Decline / 拒绝" };
@@ -651,26 +1039,6 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void OnNavItemInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args)
-    {
-        var tag = (args.InvokedItemContainer as NavigationViewItem)?.Tag?.ToString();
-        switch (tag)
-        {
-            case "folder":
-                OpenReceiveFolder();
-                break;
-            case "pair":
-                OnOpenPairingClick(this, new RoutedEventArgs());
-                break;
-            case "diag":
-                OnExportDiagClick(this, new RoutedEventArgs());
-                break;
-            case "updates":
-                await CheckUpdatesManualAsync();
-                break;
-        }
-    }
-
     private async void OnVisibilityChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_suppressVisibilityEvent) return;
@@ -857,9 +1225,10 @@ public sealed partial class MainWindow : Window
         var filePaths = snapshot.Where(s => s.Kind is StagedItemKind.File or StagedItemKind.Folder).Select(s => s.Value).ToList();
         var textItems = snapshot.Where(s => s.Kind == StagedItemKind.Text).ToList();
 
-        ShowBanner($"Sending {snapshot.Count} item(s) to {targetAddr}...");
+        UpdatePollCadence(fast: true);
+        ShowBanner($"Sending {snapshot.Count} item(s) to {targetAddr}… / 正在发送…");
 
-        var result = await Task.Run(() =>
+        var sendTask = Task.Run(() =>
         {
             string lastRaw = "";
             if (filePaths.Count > 0)
@@ -896,6 +1265,11 @@ public sealed partial class MainWindow : Window
             return (true, lastRaw);
         });
 
+        // Kick an early refresh so the live progress card appears promptly while SendFiles streams.
+        _ = Task.Delay(250).ContinueWith(_ => DispatcherQueue.TryEnqueue(() => _ = RefreshAllAsync()));
+
+        var result = await sendTask;
+
         OutputBox.Text = result.Item2;
         if (result.Item1)
         {
@@ -914,7 +1288,9 @@ public sealed partial class MainWindow : Window
         }
         else
         {
-            ShowBanner($"Send failed: {result.Item2}", InfoBarSeverity.Error);
+            var errMsg = ExtractIpcErrorMessage(result.Item2);
+            ShowBanner($"Send failed / 发送失败: {errMsg}", InfoBarSeverity.Error);
+            await RefreshAllAsync();
         }
     }
 
@@ -1014,7 +1390,60 @@ public sealed partial class MainWindow : Window
     {
         var resp = await Task.Run(() => NearlaneIpcNative.CallJson("""{"method":"PairOpen"}"""));
         OutputBox.Text = resp;
-        ShowBanner("Pairing window opened (120s).");
+
+        string? qrUri = null;
+        int expires = 120;
+        try
+        {
+            using var doc = JsonDocument.Parse(resp);
+            if (doc.RootElement.TryGetProperty("kind", out var kind) && kind.GetString() == "PairingStarted" &&
+                doc.RootElement.TryGetProperty("data", out var data))
+            {
+                qrUri = data.TryGetProperty("qr_uri", out var u) ? u.GetString() : null;
+                if (data.TryGetProperty("expires_in_secs", out var ex)) expires = ex.GetInt32();
+            }
+        }
+        catch { }
+
+        if (string.IsNullOrEmpty(qrUri))
+        {
+            ShowBanner($"Pairing failed: {ExtractIpcErrorMessage(resp)}", InfoBarSeverity.Error);
+            return;
+        }
+
+        ShowBanner($"Pairing window opened ({expires}s). / 配对窗口已开启（{expires}秒）");
+        var uriBox = new TextBox
+        {
+            Text = qrUri,
+            IsReadOnly = true,
+            TextWrapping = TextWrapping.Wrap,
+            FontFamily = new FontFamily("Consolas"),
+            FontSize = 12
+        };
+        var body = new StackPanel { Spacing = 10 };
+        body.Children.Add(new TextBlock
+        {
+            Text = $"Paste this URI on another Nearlane device within {expires} seconds to join your Fleet.\n请在 {expires} 秒内将下方配对链接粘贴到另一台 Nearlane 设备中完成配对：",
+            TextWrapping = TextWrapping.Wrap
+        });
+        body.Children.Add(uriBox);
+
+        var dialog = new ContentDialog
+        {
+            Title = "Pair Device / 配对新设备",
+            Content = body,
+            PrimaryButtonText = "Copy URI / 复制链接",
+            CloseButtonText = "Close / 关闭",
+            XamlRoot = Content.XamlRoot
+        };
+        var res = await dialog.ShowAsync();
+        if (res == ContentDialogResult.Primary)
+        {
+            var pkg = new DataPackage();
+            pkg.SetText(qrUri);
+            Clipboard.SetContent(pkg);
+            ShowBanner("Copied pairing URI to clipboard. / 已复制配对链接。", InfoBarSeverity.Success);
+        }
     }
 
     private async void OnExportDiagClick(object sender, RoutedEventArgs e)
@@ -1026,6 +1455,13 @@ public sealed partial class MainWindow : Window
         var req = WriteJsonRequest("DiagExport", w => w.WriteString("output_path", outPath));
         var resp = await Task.Run(() => NearlaneIpcNative.CallJson(req));
         OutputBox.Text = resp;
-        ShowBanner($"Diagnostics exported to {outPath}", InfoBarSeverity.Success);
+        if (resp.Contains("\"kind\":\"Error\""))
+        {
+            ShowBanner($"Diagnostics export failed: {ExtractIpcErrorMessage(resp)}", InfoBarSeverity.Error);
+        }
+        else
+        {
+            ShowBanner($"Diagnostics exported to {outPath}", InfoBarSeverity.Success);
+        }
     }
 }

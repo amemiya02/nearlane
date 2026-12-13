@@ -23,9 +23,9 @@ use nearlane_proto::{
 use nearlane_storage::recover_staging_dirs;
 use nearlane_transport::{
     EndpointTuning, IncomingConnectionKind, MultiPathLink, OfferDecision, ReceiveOutcome,
-    SendResult, TransferProgressEvent, classify_incoming_connection, create_client_endpoint,
-    create_server_endpoint, export_sas_code, peer_spki_from_connection, prepare_files_for_send,
-    prepare_text_for_send, receive_transfer_session, send_transfer_session,
+    SendResult, TransferProgressEvent, TransportError, classify_incoming_connection,
+    create_client_endpoint, create_server_endpoint, export_sas_code, peer_spki_from_connection,
+    prepare_files_for_send, prepare_text_for_send, receive_transfer_session, send_transfer_session,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,12 @@ pub enum CoreEvent {
         committed_entries: u64,
         rejected_total: u64,
         skipped_local: u64,
+    },
+    TransferFailed {
+        transfer_id_hex: String,
+        direction: String,
+        peer_name: String,
+        error: String,
     },
     TextReceived {
         transfer_id_hex: String,
@@ -113,6 +119,79 @@ pub struct ReceivedTextItem {
     pub timestamp_ms: i64,
 }
 
+/// Snapshot of an active or recently finished/failed transfer session for live UI progress and error display.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveTransferInfo {
+    pub transfer_id_hex: String,
+    /// `"send"` or `"receive"`
+    pub direction: String,
+    pub peer_name: String,
+    pub item_names: Vec<String>,
+    /// `"connecting"` | `"waiting_approval"` | `"transferring"` | `"committing"` | `"completed"` | `"failed"` | `"cancelled"`
+    pub status: String,
+    pub bytes_transferred: u64,
+    pub total_bytes: u64,
+    pub entries_completed: u64,
+    pub total_entries: u64,
+    pub speed_bytes_per_sec: u64,
+    pub error_message: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const FINISHED_TRANSFER_RETENTION_MS: i64 = 10 * 60 * 1000;
+const MAX_TRACKED_TRANSFERS: usize = 32;
+
+fn is_terminal_transfer_status(status: &str) -> bool {
+    matches!(status, "completed" | "failed" | "cancelled")
+}
+
+fn describe_transport_error(err: &TransportError) -> String {
+    match err {
+        TransportError::VerdictRejected {
+            code: verdict_code::DECLINED,
+            ..
+        } => "Transfer declined by receiver / 对方拒绝了本次传输".into(),
+        TransportError::VerdictRejected {
+            code: verdict_code::INSUFFICIENT_SPACE,
+            missing_bytes,
+        } => format!(
+            "Receiver disk space insufficient (missing {} B) / 对方磁盘空间不足",
+            missing_bytes
+        ),
+        TransportError::VerdictRejected {
+            code: verdict_code::FILE_TOO_LARGE,
+            ..
+        } => "File exceeds receiver filesystem limit / 文件大小超出对方文件系统上限".into(),
+        TransportError::VerdictRejected {
+            code: verdict_code::BUSY,
+            ..
+        }
+        | TransportError::VerdictRejected {
+            code: verdict_code::RATE_LIMITED,
+            ..
+        } => "Receiver is busy or rate-limited / 接收方正忙或触发限流，请稍后重试".into(),
+        TransportError::VerdictRejected {
+            code: verdict_code::BLOCKED,
+            ..
+        } => "Blocked by receiver / 已被接收方屏蔽".into(),
+        TransportError::Cancelled { .. } => "Transfer cancelled / 传输已取消".into(),
+        TransportError::RemoteError { detail, .. } => {
+            format!("Peer error: {detail}")
+        }
+        TransportError::Timeout(detail) => {
+            format!("Connection stalled or timed out: {detail}")
+        }
+        TransportError::Connection(e) => {
+            format!("Connection disconnected: {e}")
+        }
+        TransportError::Proto(nearlane_proto::ProtoError::UnexpectedEof) => {
+            "Peer closed connection unexpectedly / 对方意外断开了连接".into()
+        }
+        other => other.to_string(),
+    }
+}
+
 struct PendingGuestEntry {
     info: PendingGuestOfferInfo,
     peer_spki: SpkiHash,
@@ -167,6 +246,7 @@ pub struct NearlaneEngine {
     guest_gatekeeper: Arc<Mutex<GuestGatekeeper>>,
     pending_guest_offers: Arc<Mutex<HashMap<String, PendingGuestEntry>>>,
     recent_texts: Arc<Mutex<VecDeque<ReceivedTextItem>>>,
+    transfers: Arc<Mutex<VecDeque<ActiveTransferInfo>>>,
     active_links: Arc<RwLock<HashMap<[u8; 16], Arc<MultiPathLink>>>>,
     events_tx: broadcast::Sender<CoreEvent>,
     space_reserve_bytes: u64,
@@ -303,6 +383,7 @@ impl NearlaneEngine {
             guest_gatekeeper,
             pending_guest_offers: Arc::new(Mutex::new(HashMap::new())),
             recent_texts: Arc::new(Mutex::new(VecDeque::with_capacity(32))),
+            transfers: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_TRACKED_TRANSFERS))),
             active_links: Arc::new(RwLock::new(HashMap::new())),
             events_tx,
             space_reserve_bytes: cfg.space_reserve_bytes,
@@ -556,6 +637,52 @@ impl NearlaneEngine {
         ring.len() < before
     }
 
+    /// Return active and recently completed/failed transfers (newest first) for live progress & error UI.
+    pub fn active_transfers(&self) -> Vec<ActiveTransferInfo> {
+        let cutoff = now_unix_ms() - FINISHED_TRANSFER_RETENTION_MS;
+        let mut guard = self.transfers.lock();
+        guard.retain(|t| !is_terminal_transfer_status(&t.status) || t.updated_at_ms >= cutoff);
+        guard.iter().cloned().collect()
+    }
+
+    /// Dismiss a completed/failed/cancelled transfer card from the active transfer list.
+    pub fn dismiss_transfer(&self, transfer_id_hex: &str) -> bool {
+        let mut guard = self.transfers.lock();
+        let before = guard.len();
+        guard.retain(|t| {
+            t.transfer_id_hex != transfer_id_hex || !is_terminal_transfer_status(&t.status)
+        });
+        guard.len() < before
+    }
+
+    fn register_transfer(&self, info: ActiveTransferInfo) {
+        let mut guard = self.transfers.lock();
+        guard.retain(|t| t.transfer_id_hex != info.transfer_id_hex);
+        guard.push_front(info);
+        while guard.len() > MAX_TRACKED_TRANSFERS {
+            if let Some(pos) = guard
+                .iter()
+                .rposition(|t| is_terminal_transfer_status(&t.status))
+            {
+                guard.remove(pos);
+            } else {
+                guard.pop_back();
+            }
+        }
+    }
+
+    fn update_transfer_state<F: FnOnce(&mut ActiveTransferInfo)>(
+        transfers: &Arc<Mutex<VecDeque<ActiveTransferInfo>>>,
+        tid_hex: &str,
+        f: F,
+    ) {
+        let mut guard = transfers.lock();
+        if let Some(item) = guard.iter_mut().find(|t| t.transfer_id_hex == tid_hex) {
+            f(item);
+            item.updated_at_ms = now_unix_ms();
+        }
+    }
+
     /// Accept or decline a pending Guest transfer offer (§1.4, §6.7).
     pub fn respond_guest_offer(
         &self,
@@ -612,7 +739,60 @@ impl NearlaneEngine {
         fleet_pin: Option<SpkiHash>,
         prepared: nearlane_transport::PreparedTransfer,
     ) -> Result<SendResult, CoreError> {
+        let tid_hex = hex::encode(prepared.transfer_id);
         let is_fleet = fleet_pin.is_some();
+        let total_entries = prepared.items.len() as u64;
+        let total_bytes = prepared.total_bytes;
+
+        self.register_transfer(ActiveTransferInfo {
+            transfer_id_hex: tid_hex.clone(),
+            direction: "send".into(),
+            peer_name: target_addr.to_string(),
+            item_names: prepared.top_level_names.clone(),
+            status: "connecting".into(),
+            bytes_transferred: 0,
+            total_bytes,
+            entries_completed: 0,
+            total_entries,
+            speed_bytes_per_sec: 0,
+            error_message: None,
+            updated_at_ms: now_unix_ms(),
+        });
+
+        let fail_send = |peer_name: &str, peer_spki_hex: String, status: &str, err_msg: String| {
+            Self::update_transfer_state(&self.transfers, &tid_hex, |t| {
+                t.peer_name = peer_name.to_string();
+                t.status = status.to_string();
+                t.speed_bytes_per_sec = 0;
+                t.error_message = Some(err_msg.clone());
+            });
+            self.logger.log_event(
+                "error",
+                "TRANSFER_SEND_FAILED",
+                &format!("transfer={} status={} err={}", &tid_hex[..8.min(tid_hex.len())], status, err_msg),
+            );
+            let _ = self.store.append_history(&TransferHistoryRecord {
+                transfer_id_hex: tid_hex.clone(),
+                direction: "send".into(),
+                peer_name: peer_name.to_string(),
+                peer_spki_hex,
+                trust_mode: if is_fleet { "fleet".into() } else { "guest".into() },
+                status: status.to_string(),
+                total_bytes,
+                committed_entries: 0,
+                rejected_entries: 0,
+                skipped_entries: prepared.skipped_symlinks_or_special,
+                timestamp_ms: now_unix_ms(),
+                dest_path: None,
+            });
+            let _ = self.events_tx.send(CoreEvent::TransferFailed {
+                transfer_id_hex: tid_hex.clone(),
+                direction: "send".into(),
+                peer_name: peer_name.to_string(),
+                error: err_msg,
+            });
+        };
+
         let signer: Arc<dyn IdentitySigner> = if is_fleet {
             self.identity.clone()
         } else {
@@ -624,28 +804,81 @@ impl NearlaneEngine {
         };
         let tuning = EndpointTuning::default();
         let local_name = self.settings.read().device_name.clone();
-        let client = create_client_endpoint(
+        let client = match create_client_endpoint(
             None,
             signer,
             &local_name,
             policy,
             vec![ALPN_TRANSFER.to_vec()],
             &tuning,
-        )?;
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                fail_send(&target_addr.to_string(), String::new(), "failed", describe_transport_error(&e));
+                return Err(e.into());
+            }
+        };
 
-        let conn = client
+        let connecting = match client
             .connect(target_addr, "nearlane.local")
-            .map_err(nearlane_transport::TransportError::Connect)?
-            .await
-            .map_err(nearlane_transport::TransportError::Connection)?;
+            .map_err(TransportError::Connect)
+        {
+            Ok(c) => c,
+            Err(e) => {
+                fail_send(&target_addr.to_string(), String::new(), "failed", describe_transport_error(&e));
+                return Err(e.into());
+            }
+        };
 
-        let link = MultiPathLink::initiate_primary(
-            conn,
-            local_name,
-            caps::DEFAULT_V1,
-            target_addr.to_string(),
+        let conn = match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                let te = TransportError::Connection(e);
+                fail_send(&target_addr.to_string(), String::new(), "failed", describe_transport_error(&te));
+                return Err(te.into());
+            }
+            Err(_) => {
+                let te = TransportError::Timeout(format!(
+                    "could not connect to {} within {}s",
+                    target_addr,
+                    CONNECT_TIMEOUT.as_secs()
+                ));
+                fail_send(&target_addr.to_string(), String::new(), "failed", describe_transport_error(&te));
+                return Err(te.into());
+            }
+        };
+
+        let link = match tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            MultiPathLink::initiate_primary(
+                conn,
+                local_name,
+                caps::DEFAULT_V1,
+                target_addr.to_string(),
+            ),
         )
-        .await?;
+        .await
+        {
+            Ok(Ok(l)) => l,
+            Ok(Err(e)) => {
+                fail_send(&target_addr.to_string(), String::new(), "failed", describe_transport_error(&e));
+                return Err(e.into());
+            }
+            Err(_) => {
+                let te = TransportError::Timeout(format!(
+                    "handshake with {} timed out after {}s",
+                    target_addr,
+                    CONNECT_TIMEOUT.as_secs()
+                ));
+                fail_send(&target_addr.to_string(), String::new(), "failed", describe_transport_error(&te));
+                return Err(te.into());
+            }
+        };
+
+        Self::update_transfer_state(&self.transfers, &tid_hex, |t| {
+            t.peer_name = link.peer_device_name.clone();
+            t.status = "waiting_approval".into();
+        });
 
         // Propagate Fleet roster if connected to a Fleet member
         if is_fleet && (link.negotiated_caps & caps::ROSTER_SYNC) != 0 {
@@ -658,15 +891,28 @@ impl NearlaneEngine {
 
         let (ptx, mut prx) = mpsc::unbounded_channel::<TransferProgressEvent>();
         let ev_tx = self.events_tx.clone();
+        let transfers_ref = Arc::clone(&self.transfers);
         let prog_task = tokio::spawn(async move {
             let mut last_emit = Instant::now() - Duration::from_millis(200);
+            let mut last_phase = None;
             while let Some(ev) = prx.recv().await {
+                let ev_tid_hex = hex::encode(ev.transfer_id);
+                Self::update_transfer_state(&transfers_ref, &ev_tid_hex, |t| {
+                    t.status = ev.phase.as_str().to_string();
+                    t.bytes_transferred = ev.bytes_transferred;
+                    t.total_bytes = ev.total_bytes;
+                    t.entries_completed = ev.entries_completed;
+                    t.total_entries = ev.total_entries;
+                    t.speed_bytes_per_sec = ev.speed_bytes_per_sec;
+                });
+                let phase_changed = last_phase != Some(ev.phase);
                 // 10 Hz aggregation (§4.4)
-                if last_emit.elapsed() >= Duration::from_millis(100)
+                if phase_changed
+                    || last_emit.elapsed() >= Duration::from_millis(100)
                     || ev.bytes_transferred >= ev.total_bytes
                 {
                     let _ = ev_tx.send(CoreEvent::TransferProgress {
-                        transfer_id_hex: hex::encode(ev.transfer_id),
+                        transfer_id_hex: ev_tid_hex,
                         bytes_transferred: ev.bytes_transferred,
                         total_bytes: ev.total_bytes,
                         entries_completed: ev.entries_completed,
@@ -674,22 +920,64 @@ impl NearlaneEngine {
                         speed_bytes_per_sec: ev.speed_bytes_per_sec,
                     });
                     last_emit = Instant::now();
+                    last_phase = Some(ev.phase);
                 }
             }
         });
 
         let result = send_transfer_session(&link, &prepared, Some(ptx)).await;
-        prog_task.abort();
+        let _ = prog_task.await;
 
-        let send_res = result?;
+        let send_res = match result {
+            Ok(res) => res,
+            Err(e) => {
+                let status = if matches!(e, TransportError::Cancelled { .. }) {
+                    "cancelled"
+                } else {
+                    "failed"
+                };
+                fail_send(
+                    &link.peer_device_name,
+                    link.peer_spki_hash.to_hex(),
+                    status,
+                    describe_transport_error(&e),
+                );
+                link.close_all(b"send-error");
+                return Err(e.into());
+            }
+        };
+
+        let avg_speed = if send_res.elapsed_secs > 0.001 {
+            (send_res.bytes_sent as f64 / send_res.elapsed_secs) as u64
+        } else {
+            0
+        };
+        Self::update_transfer_state(&self.transfers, &tid_hex, |t| {
+            t.status = "completed".into();
+            t.bytes_transferred = total_bytes;
+            t.entries_completed = total_entries;
+            t.speed_bytes_per_sec = avg_speed;
+            t.error_message = None;
+        });
+        self.logger.log_event(
+            "info",
+            "TRANSFER_SEND_COMPLETED",
+            &format!(
+                "transfer={} bytes={} entries={}",
+                &tid_hex[..8.min(tid_hex.len())],
+                send_res.bytes_sent,
+                send_res.ack.committed_entries
+            ),
+        );
+
         let _ = self.store.append_history(&TransferHistoryRecord {
-            transfer_id_hex: hex::encode(prepared.transfer_id),
+            transfer_id_hex: tid_hex.clone(),
             direction: "send".into(),
             peer_name: link.peer_device_name.clone(),
             peer_spki_hex: link.peer_spki_hash.to_hex(),
             trust_mode: if is_fleet { "fleet".into() } else { "guest".into() },
             status: "completed".into(),
-            total_bytes: prepared.total_bytes,
+            total_bytes,
             committed_entries: send_res.ack.committed_entries,
             rejected_entries: send_res.ack.rejected_total,
             skipped_entries: send_res.skipped_local,
@@ -697,7 +985,7 @@ impl NearlaneEngine {
             dest_path: None,
         });
         let _ = self.events_tx.send(CoreEvent::TransferCompleted {
-            transfer_id_hex: hex::encode(prepared.transfer_id),
+            transfer_id_hex: tid_hex,
             committed_entries: send_res.ack.committed_entries,
             rejected_total: send_res.ack.rejected_total,
             skipped_local: send_res.skipped_local,
@@ -1046,6 +1334,7 @@ impl NearlaneEngine {
                             let decision = self
                                 .evaluate_offer(&offer, is_fleet, peer_spki_hash, &hello.device_name, &sas_code)
                                 .await;
+                            let was_accepted = matches!(&decision, OfferDecision::Accept { .. });
                             let dest_for_history = match &decision {
                                 OfferDecision::Accept { dest_root, .. } => {
                                     Some(dest_root.to_string_lossy().into_owned())
@@ -1054,17 +1343,48 @@ impl NearlaneEngine {
                             };
                             let tid_hex = hex::encode(offer.transfer_id);
                             let total_bytes = offer.total_bytes;
+                            let total_entries = offer.total_entries;
+
+                            if was_accepted {
+                                self.register_transfer(ActiveTransferInfo {
+                                    transfer_id_hex: tid_hex.clone(),
+                                    direction: "receive".into(),
+                                    peer_name: hello.device_name.clone(),
+                                    item_names: offer.top_level_names.clone(),
+                                    status: "transferring".into(),
+                                    bytes_transferred: 0,
+                                    total_bytes,
+                                    entries_completed: 0,
+                                    total_entries,
+                                    speed_bytes_per_sec: 0,
+                                    error_message: None,
+                                    updated_at_ms: now_unix_ms(),
+                                });
+                            }
 
                             let (ptx, mut prx) = mpsc::unbounded_channel::<TransferProgressEvent>();
                             let ev_tx = self.events_tx.clone();
+                            let transfers_ref = Arc::clone(&self.transfers);
                             let prog_task = tokio::spawn(async move {
                                 let mut last_emit = Instant::now() - Duration::from_millis(200);
+                                let mut last_phase = None;
                                 while let Some(ev) = prx.recv().await {
-                                    if last_emit.elapsed() >= Duration::from_millis(100)
+                                    let ev_tid_hex = hex::encode(ev.transfer_id);
+                                    Self::update_transfer_state(&transfers_ref, &ev_tid_hex, |t| {
+                                        t.status = ev.phase.as_str().to_string();
+                                        t.bytes_transferred = ev.bytes_transferred;
+                                        t.total_bytes = ev.total_bytes;
+                                        t.entries_completed = ev.entries_completed;
+                                        t.total_entries = ev.total_entries;
+                                        t.speed_bytes_per_sec = ev.speed_bytes_per_sec;
+                                    });
+                                    let phase_changed = last_phase != Some(ev.phase);
+                                    if phase_changed
+                                        || last_emit.elapsed() >= Duration::from_millis(100)
                                         || ev.bytes_transferred >= ev.total_bytes
                                     {
                                         let _ = ev_tx.send(CoreEvent::TransferProgress {
-                                            transfer_id_hex: hex::encode(ev.transfer_id),
+                                            transfer_id_hex: ev_tid_hex,
                                             bytes_transferred: ev.bytes_transferred,
                                             total_bytes: ev.total_bytes,
                                             entries_completed: ev.entries_completed,
@@ -1072,16 +1392,33 @@ impl NearlaneEngine {
                                             speed_bytes_per_sec: ev.speed_bytes_per_sec,
                                         });
                                         last_emit = Instant::now();
+                                        last_phase = Some(ev.phase);
                                     }
                                 }
                             });
 
                             let outcome =
                                 receive_transfer_session(&link, offer, decision, Some(ptx)).await;
-                            prog_task.abort();
+                            let _ = prog_task.await;
 
                             match outcome {
                                 Ok(ReceiveOutcome::FilesCommitted(ack)) => {
+                                    Self::update_transfer_state(&self.transfers, &tid_hex, |t| {
+                                        t.status = "completed".into();
+                                        t.bytes_transferred = total_bytes;
+                                        t.entries_completed = total_entries;
+                                        t.error_message = None;
+                                    });
+                                    self.logger.log_event(
+                                        "info",
+                                        "TRANSFER_RECEIVE_COMPLETED",
+                                        &format!(
+                                            "transfer={} bytes={} entries={}",
+                                            &tid_hex[..8.min(tid_hex.len())],
+                                            total_bytes,
+                                            ack.committed_entries
+                                        ),
+                                    );
                                     let _ = self.store.append_history(&TransferHistoryRecord {
                                         transfer_id_hex: tid_hex.clone(),
                                         direction: "receive".into(),
@@ -1111,6 +1448,17 @@ impl NearlaneEngine {
                                     let tid_hex = hex::encode(transfer_id);
                                     let ts_ms = now_unix_ms();
                                     let byte_len = text.len() as u64;
+                                    Self::update_transfer_state(&self.transfers, &tid_hex, |t| {
+                                        t.status = "completed".into();
+                                        t.bytes_transferred = byte_len;
+                                        t.entries_completed = 1;
+                                        t.error_message = None;
+                                    });
+                                    self.logger.log_event(
+                                        "info",
+                                        "TRANSFER_RECEIVE_COMPLETED",
+                                        &format!("transfer={} kind=text bytes={}", &tid_hex[..8.min(tid_hex.len())], byte_len),
+                                    );
                                     let kind_label = if kind == nearlane_proto::transfer_kind::CLIPBOARD {
                                         "clipboard".to_string()
                                     } else {
@@ -1152,6 +1500,62 @@ impl NearlaneEngine {
                                 }
                                 Err(e) => {
                                     warn!(transfer = %tid_hex, error = %e, "receive session failed");
+                                    let is_clean_reject = matches!(e, TransportError::VerdictRejected { .. });
+                                    if was_accepted {
+                                        let status = if matches!(e, TransportError::Cancelled { .. }) {
+                                            "cancelled"
+                                        } else {
+                                            "failed"
+                                        };
+                                        let err_msg = describe_transport_error(&e);
+                                        Self::update_transfer_state(&self.transfers, &tid_hex, |t| {
+                                            t.status = status.to_string();
+                                            t.speed_bytes_per_sec = 0;
+                                            t.error_message = Some(err_msg.clone());
+                                        });
+                                        self.logger.log_event(
+                                            "error",
+                                            "TRANSFER_RECEIVE_FAILED",
+                                            &format!(
+                                                "transfer={} status={} err={}",
+                                                &tid_hex[..8.min(tid_hex.len())],
+                                                status,
+                                                err_msg
+                                            ),
+                                        );
+                                        let _ = self.store.append_history(&TransferHistoryRecord {
+                                            transfer_id_hex: tid_hex.clone(),
+                                            direction: "receive".into(),
+                                            peer_name: hello.device_name.clone(),
+                                            peer_spki_hex: peer_spki_hash.to_hex(),
+                                            trust_mode: if is_fleet { "fleet".into() } else { "guest".into() },
+                                            status: status.to_string(),
+                                            total_bytes,
+                                            committed_entries: 0,
+                                            rejected_entries: 0,
+                                            skipped_entries: 0,
+                                            timestamp_ms: now_unix_ms(),
+                                            dest_path: dest_for_history,
+                                        });
+                                        let _ = self.events_tx.send(CoreEvent::TransferFailed {
+                                            transfer_id_hex: tid_hex.clone(),
+                                            direction: "receive".into(),
+                                            peer_name: hello.device_name.clone(),
+                                            error: err_msg,
+                                        });
+                                    }
+                                    if !is_clean_reject {
+                                        // Allow any WireFrame::Error frame to flush to the peer before closing the QUIC connection.
+                                        if let Ok(primary) = link.primary_path() {
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_millis(300),
+                                                primary.connection.closed(),
+                                            )
+                                            .await;
+                                        }
+                                        link.close_all(b"receive-error");
+                                        break;
+                                    }
                                 }
                             }
                         }

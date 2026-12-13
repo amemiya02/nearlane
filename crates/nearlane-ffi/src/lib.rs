@@ -228,6 +228,7 @@ pub unsafe extern "C" fn nearlane_mobile_status_json(handle: *const MobileNodeHa
         "peers": node.engine.discovered_peers(),
         "pending_guest_offers": node.engine.pending_guest_offers(),
         "recent_texts": node.engine.recent_texts(),
+        "transfers": node.engine.active_transfers(),
     });
     CString::new(val.to_string())
         .map(|s| s.into_raw())
@@ -507,6 +508,7 @@ pub mod android_jni {
                 "peers": node.engine.discovered_peers(),
                 "pending_guest_offers": node.engine.pending_guest_offers(),
                 "recent_texts": node.engine.recent_texts(),
+                "transfers": node.engine.active_transfers(),
                 "interfaces": doctor.interfaces,
                 "history": history,
             })

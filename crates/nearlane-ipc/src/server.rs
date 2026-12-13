@@ -389,6 +389,11 @@ async fn dispatch_request(engine: &NearlaneEngine, req: IpcRequest) -> IpcRespon
             engine.dismiss_text(&transfer_id_hex);
             IpcResponse::Ok
         }
+        IpcRequest::Transfers => IpcResponse::Transfers(engine.active_transfers()),
+        IpcRequest::DismissTransfer { transfer_id_hex } => {
+            engine.dismiss_transfer(&transfer_id_hex);
+            IpcResponse::Ok
+        }
         IpcRequest::SetVisibility { mode } => match engine.set_visibility(mode) {
             Ok(()) => IpcResponse::Ok,
             Err(e) => IpcResponse::Error {

@@ -38,7 +38,20 @@ impl IpcClient {
         let stream = tokio::net::UnixStream::connect(endpoint).await?;
 
         #[cfg(windows)]
-        let stream = tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint)?;
+        let stream = {
+            const ERROR_PIPE_BUSY: i32 = 231;
+            let mut attempt = 0u32;
+            loop {
+                match tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint) {
+                    Ok(s) => break s,
+                    Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempt < 15 => {
+                        attempt += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        };
 
         Self::handshake(stream, client_name, major, minor).await
     }

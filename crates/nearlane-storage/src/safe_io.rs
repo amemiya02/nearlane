@@ -5,6 +5,7 @@
 //! - Positional `pwrite` + best-effort preallocation (`F_PREALLOCATE` / `fallocate`)
 //! - Free disk space preflight (`statvfs`) and OS Trash relocation for Drop-Folder Overwrite Mode
 
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -17,7 +18,9 @@ use std::os::unix::fs::FileExt;
 #[cfg(unix)]
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 
-use crate::path_rules::{PathRuleError, validate_rel_path};
+#[cfg(unix)]
+use crate::path_rules::PathRuleError;
+use crate::path_rules::validate_rel_path;
 
 /// Create intermediate directories and open/create a target file strictly beneath `root_dir`,
 /// traversing step-by-step with `openat` + `O_NOFOLLOW` so symlinks can NEVER escape `root_dir` (§6.4).
@@ -173,7 +176,24 @@ pub fn write_all_at_offset(file: &File, offset: u64, data: &[u8]) -> io::Result<
     file.write_all_at(data, offset)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn write_all_at_offset(file: &File, offset: u64, data: &[u8]) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let mut written = 0usize;
+    while written < data.len() {
+        let n = file.seek_write(&data[written..], offset + written as u64)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write whole buffer at offset",
+            ));
+        }
+        written += n;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn write_all_at_offset(file: &File, offset: u64, data: &[u8]) -> io::Result<()> {
     use std::io::{Seek, SeekFrom, Write};
     let mut f = file.try_clone()?;
@@ -218,6 +238,17 @@ pub fn fdatasync_file(file: &File) -> io::Result<()> {
     file.sync_data()
 }
 
+/// Open `path` with the OS-required access rights and flush data to storage media.
+/// On Windows, `FlushFileBuffers` requires `GENERIC_WRITE` (`OpenOptions::write(true)`);
+/// opening read-only with `File::open` fails with `ERROR_ACCESS_DENIED` (OS error 5).
+pub fn sync_file_path_data(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    let f = OpenOptions::new().write(true).open(path)?;
+    #[cfg(not(windows))]
+    let f = File::open(path)?;
+    fdatasync_file(&f)
+}
+
 /// Platform batch durability sync before session commit (§6.1 #4):
 /// - Linux/Android native: `syncfs` on staging directory fd
 /// - macOS/iOS: per-file `fsync` + final `F_FULLFSYNC` on directory fd
@@ -250,7 +281,19 @@ pub fn batch_sync_staging(staging_dir: &Path, file_paths: &[PathBuf]) -> io::Res
         Ok(())
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        for p in file_paths {
+            if p.exists() {
+                let f = OpenOptions::new().write(true).open(p)?;
+                f.sync_all()?;
+            }
+        }
+        let _ = staging_dir;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         for p in file_paths {
             if let Ok(f) = OpenOptions::new().read(true).open(p) {

@@ -44,4 +44,6 @@ pub enum TransportError {
     PathBindingFailed(String),
     #[error("no live paths available")]
     NoLivePaths,
+    #[error("transfer timed out: {0}")]
+    Timeout(String),
 }

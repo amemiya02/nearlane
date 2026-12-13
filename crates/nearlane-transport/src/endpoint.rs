@@ -58,11 +58,14 @@ pub fn build_transport_config(tuning: &EndpointTuning) -> Arc<TransportConfig> {
     cfg.stream_receive_window((16 * 1024 * 1024u32).into());
     cfg.receive_window((64 * 1024 * 1024u32).into());
     cfg.send_window(64 * 1024 * 1024);
-    cfg.max_idle_timeout(Some(Duration::from_secs(90).try_into().unwrap()));
 
     if tuning.enable_keepalive {
-        // §5.3: 20s keepalive for desktop Fleet peers
-        cfg.keep_alive_interval(Some(Duration::from_secs(20)));
+        // Desktop links send 10s keepalives and detect dead peers within 30s
+        cfg.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
+        cfg.keep_alive_interval(Some(Duration::from_secs(10)));
+    } else {
+        // Mobile links omit idle keepalive (§5.3); keep 75s idle ceiling so 60s Guest approval can complete
+        cfg.max_idle_timeout(Some(Duration::from_secs(75).try_into().unwrap()));
     }
 
     let mut mtu = MtuDiscoveryConfig::default();

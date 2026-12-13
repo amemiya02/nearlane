@@ -270,6 +270,7 @@ final class NearlaneViewModel: ObservableObject {
     @Published var guestOffers: [PendingGuestOfferDTO] = []
     @Published var history: [HistoryRecordDTO] = []
     @Published var recentTexts: [ReceivedTextDTO] = []
+    @Published var activeTransfers: [ActiveTransferDTO] = []
     @Published var stagedItems: [StagedSendItem] = []
     @Published var doctor: LinkDoctorDTO?
     @Published var pairing: PairingStartedDTO?
@@ -296,6 +297,7 @@ final class NearlaneViewModel: ObservableObject {
     private var managedDaemon: Process?
     private var pollTask: Task<Void, Never>?
     private var lifecycleStarted = false
+    private var notifiedTransferStates: [String: String] = [:]
 
     var receiveDirectoryURL: URL {
         FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first?
@@ -320,7 +322,8 @@ final class NearlaneViewModel: ObservableObject {
         ensureDaemonAndConnect()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
+                let fast = self?.activeTransfers.contains(where: \.isActive) == true || self?.isSending == true
+                try? await Task.sleep(for: fast ? .milliseconds(500) : .seconds(2))
                 guard let self else { break }
                 if !self.isStartingDaemon {
                     self.refreshAll(silentDisconnect: false)
@@ -481,6 +484,7 @@ final class NearlaneViewModel: ObservableObject {
             let offers = (try? ipc.call(method: "GuestList", as: [PendingGuestOfferDTO].self)) ?? []
             let hist = (try? ipc.call(method: "History", params: ["limit": 50], as: [HistoryRecordDTO].self)) ?? []
             let texts = (try? ipc.call(method: "RecentTexts", as: [ReceivedTextDTO].self)) ?? []
+            let transfers = (try? ipc.call(method: "Transfers", as: [ActiveTransferDTO].self)) ?? []
             let doc = try? ipc.call(method: "LinkDoctor", as: LinkDoctorDTO.self)
             await MainActor.run {
                 self.status = status
@@ -489,7 +493,28 @@ final class NearlaneViewModel: ObservableObject {
                 self.guestOffers = offers
                 self.history = hist
                 self.recentTexts = texts
+                self.activeTransfers = transfers
                 self.doctor = doc
+                for t in transfers {
+                    let prev = self.notifiedTransferStates[t.transfer_id_hex]
+                    if prev != t.status {
+                        self.notifiedTransferStates[t.transfer_id_hex] = t.status
+                        if t.status == "failed" {
+                            let dirLabel = t.direction == "send" ? tr("Send to", "发送至") : tr("Receive from", "接收自")
+                            let errDetail = t.error_message ?? tr("Connection lost", "连接已断开")
+                            self.setBanner(
+                                tr("Transfer failed (\(dirLabel) \(t.peer_name)): \(errDetail)", "传输失败（\(dirLabel) \(t.peer_name)）：\(errDetail)"),
+                                kind: .error
+                            )
+                        } else if t.status == "completed" && t.direction == "receive" && prev != nil {
+                            let label = t.item_names.isEmpty ? "\(t.total_entries)" : t.item_names.joined(separator: ", ")
+                            self.setBanner(
+                                tr("Received \(label) (\(formatBinaryBytes(t.total_bytes))) from \(t.peer_name).", "已接收来自 \(t.peer_name) 的 \(label)（\(formatBinaryBytes(t.total_bytes))）。"),
+                                kind: .success
+                            )
+                        }
+                    }
+                }
                 if self.bannerKind == .error && (self.bannerMessage?.contains("nearlaned") == true || self.bannerMessage?.contains("引擎") == true) {
                     self.bannerMessage = nil
                 }
@@ -565,9 +590,9 @@ final class NearlaneViewModel: ObservableObject {
             await MainActor.run {
                 self.setBanner(
                     accept
-                        ? tr("Accepted incoming transfer.", "已接受传入传输，文件将原子保存至 ~/Downloads/Nearlane。")
+                        ? tr("Accepted incoming transfer — receiving…", "已接受传入传输，正在接收…")
                         : tr("Declined incoming transfer.", "已拒绝该传入传输。"),
-                    kind: accept ? .success : .info
+                    kind: .info
                 )
                 self.refreshAll()
             }
@@ -584,6 +609,10 @@ final class NearlaneViewModel: ObservableObject {
         let ipc = self.ipc
         isSending = true
         setBanner(tr("Sending \(paths.count) item(s) to \(trimmed)…", "正在向 \(trimmed) 发送 \(paths.count) 个项目…"), kind: .info)
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            self?.refreshAll()
+        }
         Task.detached {
             var params: [String: Any] = [
                 "target_addr": trimmed,
@@ -825,6 +854,10 @@ final class NearlaneViewModel: ObservableObject {
             tr("Sending \(snapshot.count) staged item(s) to \(trimmed)…", "正在向 \(trimmed) 发送 \(snapshot.count) 个已选项目…"),
             kind: .info
         )
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            self?.refreshAll()
+        }
 
         Task.detached {
             var totalBytes: UInt64 = 0
@@ -895,6 +928,15 @@ final class NearlaneViewModel: ObservableObject {
         let ipc = self.ipc
         Task.detached {
             try? ipc.callVoid(method: "DismissText", params: ["transfer_id_hex": transferIDHex])
+            await MainActor.run { self.refreshAll() }
+        }
+    }
+
+    func dismissTransfer(_ transferIDHex: String) {
+        activeTransfers.removeAll { $0.transfer_id_hex == transferIDHex && !$0.isActive }
+        let ipc = self.ipc
+        Task.detached {
+            try? ipc.callVoid(method: "DismissTransfer", params: ["transfer_id_hex": transferIDHex])
             await MainActor.run { self.refreshAll() }
         }
     }
@@ -1077,6 +1119,10 @@ struct MainDashboardView: View {
                     .background(bannerTint.opacity(0.12))
                 }
 
+                if !model.activeTransfers.isEmpty {
+                    ActiveTransfersBannerView(model: model)
+                }
+
                 Group {
                     switch selection {
                     case .devices: DevicesView(model: model)
@@ -1125,6 +1171,149 @@ struct MainDashboardView: View {
         case .info: return Color.nearlaneVermilion
         case .success: return .green
         case .error: return .orange
+        }
+    }
+}
+
+// MARK: - Live Transfers Progress & Error Banner
+
+struct ActiveTransfersBannerView: View {
+    @ObservedObject var model: NearlaneViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(model.activeTransfers.prefix(4)) { t in
+                let isSend = t.direction == "send"
+                let isFailed = t.status == "failed"
+                let isCompleted = t.status == "completed"
+                let accent: Color = isFailed ? .red : (isCompleted ? .green : Color.nearlaneVermilion)
+                let pct: Double = t.total_bytes > 0
+                    ? min(100.0, Double(t.bytes_transferred) * 100.0 / Double(t.total_bytes))
+                    : (isCompleted ? 100.0 : 0.0)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Image(systemName: isSend ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
+                            .foregroundStyle(accent)
+                        Text(directionTitle(t))
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        if !t.item_names.isEmpty {
+                            Text("· " + t.item_names.joined(separator: ", "))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Text(statusLabel(t.status))
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(accent.opacity(0.14), in: Capsule())
+                            .foregroundStyle(accent)
+                        if !t.isActive {
+                            if isCompleted && !isSend {
+                                Button(tr("Show in Finder", "打开目录")) {
+                                    model.openReceiveDirectory()
+                                }
+                                .controlSize(.mini)
+                            }
+                            Button {
+                                model.dismissTransfer(t.transfer_id_hex)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption.bold())
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if t.status == "connecting" || t.status == "waiting_approval" || t.status == "committing" || (t.isActive && t.total_bytes == 0) {
+                        ProgressView()
+                            .progressViewStyle(.linear)
+                            .tint(accent)
+                    } else {
+                        ProgressView(value: pct, total: 100.0)
+                            .progressViewStyle(.linear)
+                            .tint(accent)
+                    }
+
+                    HStack {
+                        Text(metricsLine(t, pct: pct))
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+
+                    if let err = t.error_message, !err.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.red)
+                                .font(.caption)
+                            Text(err)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                                .textSelection(.enabled)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.red.opacity(0.09), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+                .padding(10)
+                .background(.background, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(accent.opacity(isFailed || t.isActive ? 0.45 : 0.2), lineWidth: 1)
+                )
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Color.primary.opacity(0.03))
+    }
+
+    private func directionTitle(_ t: ActiveTransferDTO) -> String {
+        if t.direction == "send" {
+            if t.isActive { return tr("Sending to \(t.peer_name)", "正在发送至 \(t.peer_name)") }
+            if t.status == "completed" { return tr("Sent to \(t.peer_name)", "已发送至 \(t.peer_name)") }
+            return tr("Send to \(t.peer_name)", "发送至 \(t.peer_name)")
+        } else {
+            if t.isActive { return tr("Receiving from \(t.peer_name)", "正在接收自 \(t.peer_name)") }
+            if t.status == "completed" { return tr("Received from \(t.peer_name)", "已接收自 \(t.peer_name)") }
+            return tr("Receive from \(t.peer_name)", "接收自 \(t.peer_name)")
+        }
+    }
+
+    private func statusLabel(_ status: String) -> String {
+        switch status {
+        case "connecting": return tr("Connecting", "连接中")
+        case "waiting_approval": return tr("Waiting Approval", "等待确认")
+        case "transferring": return tr("Transferring", "传输中")
+        case "committing": return tr("Saving to Disk", "校验落盘中")
+        case "completed": return tr("Completed", "已完成")
+        case "failed": return tr("Failed", "传输失败")
+        case "cancelled": return tr("Cancelled", "已取消")
+        default: return status
+        }
+    }
+
+    private func metricsLine(_ t: ActiveTransferDTO, pct: Double) -> String {
+        switch t.status {
+        case "connecting":
+            return tr("Establishing encrypted QUIC connection…", "正在建立加密连接…")
+        case "waiting_approval":
+            return tr("Waiting for peer to accept (\(formatBinaryBytes(t.total_bytes)))…", "等待对方确认接收（\(formatBinaryBytes(t.total_bytes))）…")
+        case "committing":
+            return tr("100% · \(formatBinaryBytes(t.total_bytes)) · Verifying & syncing to disk…", "100% · \(formatBinaryBytes(t.total_bytes)) · 正在校验并写入磁盘…")
+        case "completed":
+            let base = "100% · \(formatBinaryBytes(t.total_bytes))"
+            return t.speed_bytes_per_sec > 0 ? "\(base) · \(formatBinaryBytes(t.speed_bytes_per_sec))/s" : base
+        default:
+            let base = String(format: "%.1f%% · %@ / %@", pct, formatBinaryBytes(t.bytes_transferred), formatBinaryBytes(t.total_bytes))
+            return t.speed_bytes_per_sec > 0 ? "\(base) · \(formatBinaryBytes(t.speed_bytes_per_sec))/s" : base
         }
     }
 }
