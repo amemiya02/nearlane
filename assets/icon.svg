@@ -1,14 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <defs>
-    <linearGradient id="porcelain" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#FAFAF7" />
-      <stop offset="100%" stop-color="#EAECE8" />
-    </linearGradient>
-  </defs>
-  <rect x="20" y="20" width="984" height="984" rx="220" ry="220" fill="url(#porcelain)" stroke="#14161A" stroke-opacity="0.10" stroke-width="8" />
-  <rect x="28" y="28" width="968" height="968" rx="212" ry="212" fill="none" stroke="#FFFFFF" stroke-opacity="0.70" stroke-width="4" />
-  <!-- Upper express lane (outbound right) — Carbon Ink -->
-  <polygon points="212,318 656,318 812,474 212,474" fill="#14161A" />
-  <!-- Lower express lane (inbound left) — Signal Vermilion -->
-  <polygon points="812,706 368,706 212,550 812,550" fill="#EB4418" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">Nearlane app icon</title>
+  <rect x="0" y="0" width="256" height="256" rx="56" fill="#D93B18"/>
+  <g id="symbol" fill="#FFFFFF" transform="translate(46.08 46.08) scale(0.64)">
+    <path d="M46 124 H98 A26 26 0 0 0 124 98 V46 A20 20 0 0 1 144 26 H210 A20 20 0 0 1 230 46 V112 A20 20 0 0 1 210 132 H158 A26 26 0 0 0 132 158 V210 A20 20 0 0 1 112 230 H46 A20 20 0 0 1 26 210 V144 A20 20 0 0 1 46 124 Z"/>
+  </g>
 </svg>

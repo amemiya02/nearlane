@@ -1,19 +1,27 @@
 <div align="center">
 
-<img src="assets/icon.png" width="128" height="128" alt="Nearlane icon">
+<img src="assets/icon.png" width="112" height="112" alt="Nearlane icon">
 
-# Nearlane
+<br>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/nearlane-wordmark-white.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/brand/nearlane-wordmark-black.svg">
+  <img src="assets/brand/nearlane-wordmark-black.svg" height="44" alt="Nearlane">
+</picture>
+
+<br>
 
 **Zero-account, offline near-field file transfer with five-platform native integration.**
 
 Fast multi-path QUIC mTLS 1.3 transfers, atomic power-loss-durable commits, and native system integration for macOS, iOS, Windows, Linux, and Android.
 
 [![CI](https://github.com/amemiya02/nearlane/actions/workflows/ci.yml/badge.svg)](https://github.com/amemiya02/nearlane/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/amemiya02/nearlane?color=0ea5e9)](https://github.com/amemiya02/nearlane/releases/latest)
-[![License](https://img.shields.io/badge/license-Apache--2.0-22c55e)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-Edition%202024-orange)](Cargo.toml)
-[![Network](https://img.shields.io/badge/egress-zero%20public%20internet-0284c7)](#security--threat-model)
-[![i18n](https://img.shields.io/badge/i18n-English%20%7C%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-6366f1)](i18n/GLOSSARY.md)
+[![Release](https://img.shields.io/github/v/release/amemiya02/nearlane?color=d93b18)](https://github.com/amemiya02/nearlane/releases/latest)
+[![License](https://img.shields.io/badge/license-Apache--2.0-14161a)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-Edition%202024-d93b18)](Cargo.toml)
+[![Network](https://img.shields.io/badge/egress-zero%20public%20internet-14161a)](#security--threat-model)
+[![i18n](https://img.shields.io/badge/i18n-English%20%7C%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-475569)](i18n/GLOSSARY.md)
 
 **English** · [简体中文](README.zh-CN.md)
 

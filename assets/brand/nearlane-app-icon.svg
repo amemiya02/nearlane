@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">Nearlane app icon</title>
+  <rect x="0" y="0" width="256" height="256" rx="56" fill="#D93B18"/>
+  <g id="symbol" fill="#FFFFFF" transform="translate(46.08 46.08) scale(0.64)">
+    <path d="M46 124 H98 A26 26 0 0 0 124 98 V46 A20 20 0 0 1 144 26 H210 A20 20 0 0 1 230 46 V112 A20 20 0 0 1 210 132 H158 A26 26 0 0 0 132 158 V210 A20 20 0 0 1 112 230 H46 A20 20 0 0 1 26 210 V144 A20 20 0 0 1 46 124 Z"/>
+  </g>
+</svg>
