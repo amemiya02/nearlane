@@ -60,7 +60,7 @@ public sealed partial class MainWindow : Window
 
     private readonly List<StagedSendItem> _staged = [];
     private readonly List<PeerInfo> _peers = [];
-    private readonly DispatcherQueueTimer _pollTimer;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _pollTimer;
     private Process? _managedDaemon;
     private string _primaryLanAddress = "";
     private bool _suppressVisibilityEvent;
