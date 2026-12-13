@@ -38,14 +38,12 @@ targets:
       - path: NearlaneApp
     settings:
       base:
+        PRODUCT_NAME: Nearlane
         PRODUCT_BUNDLE_IDENTIFIER: app.nearlane.macos
         INFOPLIST_FILE: NearlaneApp/Info.plist
         SWIFT_OBJC_BRIDGING_HEADER: Shared/NearlaneIPC-Bridging-Header.h
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     dependencies:
-      - target: NearlaneAgent
-        embed: true
-        codeSign: false
       - target: NearlaneShareExtension
         embed: true
         codeSign: false

@@ -142,6 +142,15 @@ public struct PairingStartedDTO: Decodable, Sendable {
     public let expires_in_secs: UInt64
 }
 
+public struct SendOutcomeDTO: Decodable, Sendable {
+    public let transfer_id_hex: String
+    public let committed_entries: UInt64
+    public let rejected_total: UInt64
+    public let skipped_local: UInt64
+    public let bytes_sent: UInt64
+    public let elapsed_secs: Double
+}
+
 public struct HistoryRecordDTO: Decodable, Identifiable, Sendable {
     public var id: String { "\(timestamp_ms)-\(transfer_id_hex)" }
     public let transfer_id_hex: String
@@ -153,6 +162,16 @@ public struct HistoryRecordDTO: Decodable, Identifiable, Sendable {
     public let committed_entries: UInt64
     public let rejected_entries: UInt64
     public let timestamp_ms: Int64
+    public let dest_path: String?
+}
+
+public struct LocalInterfaceDTO: Decodable, Identifiable, Sendable {
+    public var id: String { "\(name)-\(ip)" }
+    public let name: String
+    public let index: UInt32
+    public let ip: String
+    public let kind: String
+    public let is_link_local_v6: Bool
 }
 
 public struct DoctorIssueDTO: Decodable, Identifiable, Sendable {
@@ -163,6 +182,7 @@ public struct DoctorIssueDTO: Decodable, Identifiable, Sendable {
 
 public struct LinkDoctorDTO: Decodable, Sendable {
     public let listen_port: UInt16
+    public let interfaces: [LocalInterfaceDTO]
     public let discovered_peer_count: Int
     public let issues: [DoctorIssueDTO]
 }

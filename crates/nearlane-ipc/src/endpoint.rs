@@ -34,6 +34,11 @@ pub fn default_ipc_endpoint() -> PathBuf {
                     return candidate;
                 }
             }
+            // Stable user-private path shared cleanly between Finder .app, Agent, and CLI
+            let cache_sock = home.join("Library/Caches/app.nearlane/d.sock");
+            if cache_sock.as_os_str().len() < 100 {
+                return cache_sock;
+            }
         }
         std::env::temp_dir().join("nearlane-d.sock")
     }

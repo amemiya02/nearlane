@@ -2,28 +2,216 @@ import SwiftUI
 import CoreImage.CIFilterBuiltins
 import ServiceManagement
 import AppKit
+import UniformTypeIdentifiers
+
+// MARK: - Brand Tokens & Bilingual Helpers
+
+private extension Color {
+    static let nearlaneVermilion = Color(red: 217.0 / 255.0, green: 59.0 / 255.0, blue: 24.0 / 255.0)
+    static let nearlaneVermilionLight = Color(red: 240.0 / 255.0, green: 84.0 / 255.0, blue: 50.0 / 255.0)
+}
+
+private var isZhHans: Bool {
+    Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") == true
+}
+
+private func tr(_ en: String, _ zh: String) -> String {
+    isZhHans ? zh : en
+}
+
+/// Canonical Near Dock vector mark (17-anchor C1-tangent bridge, normalized to 256x256).
+struct NearDockMark: Shape {
+    func path(in rect: CGRect) -> Path {
+        let s = min(rect.width, rect.height) / 256.0
+        let ox = rect.minX + (rect.width - 256.0 * s) / 2.0
+        let oy = rect.minY + (rect.height - 256.0 * s) / 2.0
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: ox + x * s, y: oy + y * s)
+        }
+        var p = Path()
+        p.move(to: pt(46, 124))
+        p.addLine(to: pt(98, 124))
+        p.addArc(center: pt(98, 98), radius: 26 * s, startAngle: .degrees(90), endAngle: .degrees(0), clockwise: true)
+        p.addLine(to: pt(124, 46))
+        p.addArc(center: pt(144, 46), radius: 20 * s, startAngle: .degrees(180), endAngle: .degrees(270), clockwise: false)
+        p.addLine(to: pt(210, 26))
+        p.addArc(center: pt(210, 46), radius: 20 * s, startAngle: .degrees(270), endAngle: .degrees(0), clockwise: false)
+        p.addLine(to: pt(230, 112))
+        p.addArc(center: pt(210, 112), radius: 20 * s, startAngle: .degrees(0), endAngle: .degrees(90), clockwise: false)
+        p.addLine(to: pt(158, 132))
+        p.addArc(center: pt(158, 158), radius: 26 * s, startAngle: .degrees(270), endAngle: .degrees(180), clockwise: true)
+        p.addLine(to: pt(132, 210))
+        p.addArc(center: pt(112, 210), radius: 20 * s, startAngle: .degrees(0), endAngle: .degrees(90), clockwise: false)
+        p.addLine(to: pt(46, 230))
+        p.addArc(center: pt(46, 210), radius: 20 * s, startAngle: .degrees(90), endAngle: .degrees(180), clockwise: false)
+        p.addLine(to: pt(26, 144))
+        p.addArc(center: pt(46, 144), radius: 20 * s, startAngle: .degrees(180), endAngle: .degrees(270), clockwise: false)
+        p.closeSubpath()
+        return p
+    }
+}
+
+/// Template menu-bar NSImage drawn from the canonical Near Dock mark (18x18 pt).
+@MainActor
+private func makeMenuBarNearDockImage() -> NSImage {
+    let size = NSSize(width: 18, height: 18)
+    let img = NSImage(size: size, flipped: true) { rect in
+        let inset = rect.insetBy(dx: 1.5, dy: 1.5)
+        let cgPath = NearDockMark().path(in: inset).cgPath
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+        ctx.addPath(cgPath)
+        ctx.setFillColor(NSColor.black.cgColor)
+        ctx.fillPath()
+        return true
+    }
+    img.isTemplate = true
+    return img
+}
+
+// MARK: - App Entry & Menu Bar + Floating Drop Dock Controller
+
+@MainActor
+final class NearlaneAppDelegate: NSObject, NSApplicationDelegate {
+    let model = NearlaneViewModel()
+    private var statusItem: NSStatusItem?
+    private var dropDockPanel: NSPanel?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        setupStatusItem()
+        prewarmDropDockPanel()
+        model.startLifecycle()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        model.stopManagedDaemonIfOwned()
+    }
+
+    private func setupStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.button?.image = makeMenuBarNearDockImage()
+        item.button?.toolTip = "Nearlane"
+        let menu = NSMenu()
+        let openItem = NSMenuItem(
+            title: tr("Open Nearlane", "打开 Nearlane"),
+            action: #selector(openMainWindow),
+            keyEquivalent: ""
+        )
+        openItem.target = self
+        menu.addItem(openItem)
+
+        let dockItem = NSMenuItem(
+            title: tr("Toggle Floating Drop Dock", "显示 / 隐藏悬浮舱"),
+            action: #selector(toggleDropDock),
+            keyEquivalent: "d"
+        )
+        dockItem.keyEquivalentModifierMask = [.command, .shift]
+        dockItem.target = self
+        menu.addItem(dockItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        let recvItem = NSMenuItem(
+            title: tr("Open Received Folder", "在 Finder 中打开接收目录"),
+            action: #selector(openReceiveFolder),
+            keyEquivalent: ""
+        )
+        recvItem.target = self
+        menu.addItem(recvItem)
+
+        let restartItem = NSMenuItem(
+            title: tr("Restart Local Daemon", "重启后台引擎"),
+            action: #selector(restartDaemon),
+            keyEquivalent: ""
+        )
+        restartItem.target = self
+        menu.addItem(restartItem)
+
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(NSMenuItem(title: tr("Quit Nearlane", "退出 Nearlane"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        item.menu = menu
+        self.statusItem = item
+    }
+
+    private func prewarmDropDockPanel() {
+        let panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 156),
+            styleMask: [.nonactivatingPanel, .borderless, .hudWindow],
+            backing: .buffered,
+            defer: false
+        )
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.isMovableByWindowBackground = true
+        panel.hidesOnDeactivate = false
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.contentView = NSHostingView(rootView: FloatingDropDockView(model: model) { [weak panel] in
+            panel?.orderOut(nil)
+        })
+        panel.orderOut(nil)
+        self.dropDockPanel = panel
+    }
+
+    @objc func openMainWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.windows.first(where: { !($0 is NSPanel) })?.makeKeyAndOrderFront(nil)
+    }
+
+    @objc func toggleDropDock() {
+        guard let panel = dropDockPanel else { return }
+        if panel.isVisible {
+            panel.orderOut(nil)
+        } else {
+            model.refreshAll()
+            if let screen = NSScreen.main {
+                let frame = screen.visibleFrame
+                let x = frame.midX - panel.frame.width / 2
+                let y = frame.maxY - panel.frame.height - 16
+                panel.setFrameOrigin(NSPoint(x: x, y: y))
+            }
+            panel.orderFrontRegardless()
+        }
+    }
+
+    @objc func openReceiveFolder() {
+        model.openReceiveDirectory()
+    }
+
+    @objc func restartDaemon() {
+        model.restartDaemon()
+    }
+}
 
 @main
 struct NearlaneMacApp: App {
-    @StateObject private var model = NearlaneViewModel()
+    @NSApplicationDelegateAdaptor(NearlaneAppDelegate.self) private var delegate
 
     var body: some Scene {
         WindowGroup {
-            MainDashboardView(model: model)
-                .frame(minWidth: 780, minHeight: 540)
+            MainDashboardView(model: delegate.model) {
+                delegate.toggleDropDock()
+            }
+            .frame(minWidth: 840, minHeight: 580)
+            .tint(Color.nearlaneVermilion)
         }
         .commands {
             CommandGroup(replacing: .appSettings) {
-                Button(String(localized: "action-export-diag")) {
-                    model.exportDiagnostics()
+                Button(tr("Export Diagnostics Bundle", "导出诊断包")) {
+                    delegate.model.exportDiagnostics()
                 }
             }
         }
     }
 }
 
+// MARK: - ViewModel & Automatic Daemon Lifecycle
+
 enum SidebarSection: Hashable {
     case devices, guestOffers, pairing, history, doctor, settings
+}
+
+enum BannerKind {
+    case info, success, error
 }
 
 @MainActor
@@ -36,14 +224,199 @@ final class NearlaneViewModel: ObservableObject {
     @Published var doctor: LinkDoctorDTO?
     @Published var pairing: PairingStartedDTO?
     @Published var joinQRInput: String = ""
+    @Published var joinAddrOverride: String = ""
+    @Published var manualTargetAddr: String = ""
+    @Published var textToSend: String = ""
     @Published var bannerMessage: String?
+    @Published var bannerKind: BannerKind = .info
+    @Published var isStartingDaemon: Bool = false
+    @Published var isSending: Bool = false
     @Published var launchAtLogin: Bool = false
 
     private let ipc = NearlaneIPCClient.shared
+    private var managedDaemon: Process?
+    private var pollTask: Task<Void, Never>?
+    private var lifecycleStarted = false
 
-    func refreshAll() {
-        Task.detached { [ipc] in
+    var receiveDirectoryURL: URL {
+        FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Nearlane", isDirectory: true)
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads/Nearlane", isDirectory: true)
+    }
+
+    var primaryLanAddress: String? {
+        guard let port = status?.listen_port else { return nil }
+        if let iface = doctor?.interfaces.first(where: { !$0.is_link_local_v6 }) ?? doctor?.interfaces.first {
+            if iface.ip.contains(":") {
+                return "[\(iface.ip)]:\(port)"
+            }
+            return "\(iface.ip):\(port)"
+        }
+        return "127.0.0.1:\(port)"
+    }
+
+    func startLifecycle() {
+        guard !lifecycleStarted else { return }
+        lifecycleStarted = true
+        ensureDaemonAndConnect()
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                guard let self else { break }
+                if !self.isStartingDaemon {
+                    self.refreshAll(silentDisconnect: false)
+                }
+            }
+        }
+    }
+
+    func stopManagedDaemonIfOwned() {
+        pollTask?.cancel()
+        pollTask = nil
+        if let proc = managedDaemon, proc.isRunning {
+            proc.terminate()
+        }
+        managedDaemon = nil
+    }
+
+    private func locateNearlanedBinary() -> URL? {
+        let fm = FileManager.default
+        var candidates: [URL] = []
+        if let execDir = Bundle.main.executableURL?.deletingLastPathComponent() {
+            candidates.append(execDir.appendingPathComponent("nearlaned"))
+        }
+        candidates.append(URL(fileURLWithPath: "/Applications/Nearlane.app/Contents/MacOS/nearlaned"))
+        candidates.append(URL(fileURLWithPath: "/opt/homebrew/bin/nearlaned"))
+        candidates.append(URL(fileURLWithPath: "/usr/local/bin/nearlaned"))
+        for url in candidates where fm.isExecutableFile(atPath: url.path) {
+            return url
+        }
+        return nil
+    }
+
+    func ensureDaemonAndConnect() {
+        isStartingDaemon = true
+        bannerMessage = nil
+
+        let ipc = self.ipc
+        let binURL = locateNearlanedBinary()
+        let endpoint = ipc.defaultEndpoint()
+        let deviceName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+
+        Task {
+            // 1. Check if nearlaned is already running
+            let alreadyUp = await Task.detached {
+                (try? ipc.call(method: "Status", as: DaemonStatusDTO.self)) != nil
+            }.value
+
+            if alreadyUp {
+                self.isStartingDaemon = false
+                self.refreshAll()
+                return
+            }
+
+            // 2. Spawn bundled nearlaned automatically
+            guard let binURL else {
+                self.isStartingDaemon = false
+                self.setBanner(
+                    tr("Could not locate bundled nearlaned binary.", "未找到内置的 nearlaned 引擎二进制文件，请重新安装 Nearlane.app。"),
+                    kind: .error
+                )
+                return
+            }
+
+            do {
+                let proc = try spawnDaemon(binary: binURL, endpoint: endpoint, deviceName: deviceName)
+                self.managedDaemon = proc
+            } catch {
+                self.isStartingDaemon = false
+                self.setBanner(
+                    tr("Failed to start local daemon: \(error.localizedDescription)", "启动本地引擎失败：\(error.localizedDescription)"),
+                    kind: .error
+                )
+                return
+            }
+
+            // 3. Wait up to 4.5s for IPC socket readiness
+            for _ in 0..<30 {
+                try? await Task.sleep(for: .milliseconds(150))
+                let ok = await Task.detached {
+                    (try? ipc.call(method: "Status", as: DaemonStatusDTO.self)) != nil
+                }.value
+                if ok {
+                    self.isStartingDaemon = false
+                    self.bannerMessage = nil
+                    self.refreshAll()
+                    return
+                }
+            }
+
+            self.isStartingDaemon = false
+            self.setBanner(
+                tr("Local engine started slowly. Click Restart Daemon to retry.", "本地引擎响应超时，请点击「重启引擎」重试。"),
+                kind: .error
+            )
+        }
+    }
+
+    func restartDaemon() {
+        if let proc = managedDaemon, proc.isRunning {
+            proc.terminate()
+            proc.waitUntilExit()
+        }
+        managedDaemon = nil
+        status = nil
+        ensureDaemonAndConnect()
+    }
+
+    private func spawnDaemon(binary: URL, endpoint: String, deviceName: String) throws -> Process {
+        let logDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/Nearlane", isDirectory: true)
+        try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        let logURL = logDir.appendingPathComponent("nearlaned.log")
+        if !FileManager.default.fileExists(atPath: logURL.path) {
+            FileManager.default.createFile(atPath: logURL.path, contents: nil)
+        }
+
+        let proc = Process()
+        proc.executableURL = binary
+        proc.arguments = [
+            "--ipc-path", endpoint,
+            "--device-name", deviceName,
+        ]
+        if let logHandle = try? FileHandle(forWritingTo: logURL) {
+            _ = try? logHandle.seekToEnd()
+            proc.standardOutput = logHandle
+            proc.standardError = logHandle
+        } else {
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+        }
+        try proc.run()
+        return proc
+    }
+
+    func setBanner(_ message: String, kind: BannerKind = .info) {
+        self.bannerMessage = message
+        self.bannerKind = kind
+    }
+
+    func refreshAll(silentDisconnect: Bool = true) {
+        let ipc = self.ipc
+        Task.detached {
             let status = try? ipc.call(method: "Status", as: DaemonStatusDTO.self)
+            guard let status else {
+                await MainActor.run {
+                    self.status = nil
+                    if !silentDisconnect && !self.isStartingDaemon {
+                        self.setBanner(
+                            tr("Local nearlaned daemon is offline.", "本地 nearlaned 引擎未运行，可点击右侧按钮一键启动。"),
+                            kind: .error
+                        )
+                    }
+                }
+                return
+            }
             let peers = (try? ipc.call(method: "ListPeers", as: [DiscoveredPeerDTO].self)) ?? []
             let fleet = (try? ipc.call(method: "FleetList", as: [FleetMemberDTO].self)) ?? []
             let offers = (try? ipc.call(method: "GuestList", as: [PendingGuestOfferDTO].self)) ?? []
@@ -56,9 +429,7 @@ final class NearlaneViewModel: ObservableObject {
                 self.guestOffers = offers
                 self.history = hist
                 self.doctor = doc
-                if status == nil {
-                    self.bannerMessage = "nearlaned is not running at \(ipc.defaultEndpoint())"
-                } else {
+                if self.bannerKind == .error && (self.bannerMessage?.contains("nearlaned") == true || self.bannerMessage?.contains("引擎") == true) {
                     self.bannerMessage = nil
                 }
             }
@@ -66,127 +437,299 @@ final class NearlaneViewModel: ObservableObject {
     }
 
     func setVisibility(_ mode: String) {
-        Task.detached { [ipc] in
+        let ipc = self.ipc
+        Task.detached {
             try? ipc.callVoid(method: "SetVisibility", params: ["mode": mode])
             await MainActor.run { self.refreshAll() }
         }
     }
 
     func openPairing() {
-        Task.detached { [ipc] in
-            let info = try? ipc.call(method: "PairOpen", as: PairingStartedDTO.self)
-            await MainActor.run { self.pairing = info }
+        let ipc = self.ipc
+        Task.detached {
+            do {
+                let info = try ipc.call(method: "PairOpen", as: PairingStartedDTO.self)
+                await MainActor.run {
+                    self.pairing = info
+                    self.setBanner(tr("Pairing window open for \(info.expires_in_secs)s.", "配对窗口已开启（有效 \(info.expires_in_secs) 秒）。"), kind: .info)
+                }
+            } catch {
+                await MainActor.run { self.setBanner(error.localizedDescription, kind: .error) }
+            }
         }
     }
 
     func joinPairingQR() {
         let uri = joinQRInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !uri.isEmpty else { return }
-        Task.detached { [ipc] in
+        let overrideAddr = joinAddrOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ipc = self.ipc
+        Task.detached {
+            var params: [String: Any] = ["qr_uri": uri]
+            if !overrideAddr.isEmpty {
+                params["override_addr"] = overrideAddr
+            }
             do {
-                let member = try ipc.call(method: "PairJoinQr", params: ["qr_uri": uri], as: FleetMemberDTO.self)
+                let member = try ipc.call(method: "PairJoinQr", params: params, as: FleetMemberDTO.self)
                 await MainActor.run {
                     self.joinQRInput = ""
-                    self.bannerMessage = "Paired with \(member.device_name)"
+                    self.joinAddrOverride = ""
+                    self.setBanner(tr("Paired with \(member.device_name).", "已与「\(member.device_name)」配对成功。"), kind: .success)
                     self.refreshAll()
                 }
             } catch {
-                await MainActor.run { self.bannerMessage = error.localizedDescription }
+                await MainActor.run { self.setBanner(error.localizedDescription, kind: .error) }
             }
         }
     }
 
     func revokeMember(_ spki: String) {
-        Task.detached { [ipc] in
+        let ipc = self.ipc
+        Task.detached {
             try? ipc.callVoid(method: "FleetRevoke", params: ["spki_hex": spki])
-            await MainActor.run { self.refreshAll() }
+            await MainActor.run {
+                self.setBanner(tr("Device revoked from My Fleet.", "已从自有设备名册移除该设备。"), kind: .info)
+                self.refreshAll()
+            }
         }
     }
 
     func respondGuest(offerID: String, accept: Bool, block: Bool) {
-        Task.detached { [ipc] in
+        let ipc = self.ipc
+        Task.detached {
             try? ipc.callVoid(
                 method: "GuestRespond",
                 params: ["offer_id": offerID, "accept": accept, "block_peer": block]
             )
-            await MainActor.run { self.refreshAll() }
+            await MainActor.run {
+                self.setBanner(
+                    accept
+                        ? tr("Accepted incoming transfer.", "已接受传入传输，文件将原子保存至 ~/Downloads/Nearlane。")
+                        : tr("Declined incoming transfer.", "已拒绝该传入传输。"),
+                    kind: accept ? .success : .info
+                )
+                self.refreshAll()
+            }
         }
     }
 
     func sendFiles(to address: String, fleetSPKI: String?, urls: [URL]) {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !urls.isEmpty else {
+            setBanner(tr("Select or enter a target IP:Port first.", "请先选择目标设备或输入对方 IP:端口。"), kind: .error)
+            return
+        }
         let paths = urls.map(\.path)
-        var params: [String: Any] = [
-            "target_addr": address,
-            "paths": paths,
-            "follow_symlinks": false,
-        ]
-        if let fleetSPKI { params["fleet_spki_hex"] = fleetSPKI }
-        Task.detached { [ipc] in
+        let ipc = self.ipc
+        isSending = true
+        setBanner(tr("Sending \(paths.count) item(s) to \(trimmed)…", "正在向 \(trimmed) 发送 \(paths.count) 个项目…"), kind: .info)
+        Task.detached {
+            var params: [String: Any] = [
+                "target_addr": trimmed,
+                "paths": paths,
+                "follow_symlinks": false,
+            ]
+            if let fleetSPKI { params["fleet_spki_hex"] = fleetSPKI }
             do {
-                try ipc.callVoid(method: "SendFiles", params: params)
+                let outcome = try ipc.call(method: "SendFiles", params: params, as: SendOutcomeDTO.self)
                 await MainActor.run {
-                    self.bannerMessage = String(localized: "transfer-status-completed")
+                    self.isSending = false
+                    let sizeStr = formatBinaryBytes(outcome.bytes_sent)
+                    let timeStr = String(format: "%.2fs", outcome.elapsed_secs)
+                    self.setBanner(
+                        tr(
+                            "Sent \(outcome.committed_entries) item(s) (\(sizeStr)) in \(timeStr).",
+                            "发送完成：\(outcome.committed_entries) 项（\(sizeStr)），耗时 \(timeStr)。"
+                        ),
+                        kind: .success
+                    )
                     self.refreshAll()
                 }
             } catch {
-                await MainActor.run { self.bannerMessage = error.localizedDescription }
+                await MainActor.run {
+                    self.isSending = false
+                    self.setBanner(error.localizedDescription, kind: .error)
+                }
             }
         }
+    }
+
+    func sendText(to address: String, fleetSPKI: String?, text: String, isClipboard: Bool = false) {
+        let trimmedAddr = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAddr.isEmpty, !trimmedText.isEmpty else {
+            setBanner(tr("Enter target address and text first.", "请填写目标地址和要发送的文本。"), kind: .error)
+            return
+        }
+        let ipc = self.ipc
+        isSending = true
+        Task.detached {
+            var params: [String: Any] = [
+                "target_addr": trimmedAddr,
+                "text": trimmedText,
+                "is_clipboard": isClipboard,
+            ]
+            if let fleetSPKI { params["fleet_spki_hex"] = fleetSPKI }
+            do {
+                _ = try ipc.call(method: "SendText", params: params, as: SendOutcomeDTO.self)
+                await MainActor.run {
+                    self.isSending = false
+                    self.textToSend = ""
+                    self.setBanner(tr("Text sent to \(trimmedAddr).", "文本已发送至 \(trimmedAddr)。"), kind: .success)
+                    self.refreshAll()
+                }
+            } catch {
+                await MainActor.run {
+                    self.isSending = false
+                    self.setBanner(error.localizedDescription, kind: .error)
+                }
+            }
+        }
+    }
+
+    func enqueueOffline(_ urls: [URL], forFleet member: FleetMemberDTO) {
+        let ipc = self.ipc
+        let paths = urls.map(\.path)
+        Task.detached {
+            let params: [String: Any] = [
+                "target_spki_hex": member.spki_hash,
+                "target_device_name": member.device_name,
+                "paths": paths,
+            ]
+            do {
+                try ipc.callVoid(method: "EnqueueOffline", params: params)
+                await MainActor.run {
+                    self.setBanner(
+                        tr("Queued \(paths.count) item(s) for \(member.device_name).", "已为「\(member.device_name)」离线暂存 \(paths.count) 项，上线后自动投递。"),
+                        kind: .success
+                    )
+                    self.refreshAll()
+                }
+            } catch {
+                await MainActor.run { self.setBanner(error.localizedDescription, kind: .error) }
+            }
+        }
+    }
+
+    func pickAndSendFiles(to address: String, fleetSPKI: String?) {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.prompt = tr("Send", "发送")
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            sendFiles(to: address, fleetSPKI: fleetSPKI, urls: panel.urls)
+        }
+    }
+
+    func openReceiveDirectory() {
+        let url = receiveDirectoryURL
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(url)
+    }
+
+    func copyToPasteboard(_ text: String, label: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        setBanner(tr("Copied \(label): \(text)", "已复制\(label)：\(text)"), kind: .info)
     }
 
     func exportDiagnostics() {
         let dest = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Downloads/nearlane-diag.json").path
-        Task.detached { [ipc] in
-            try? ipc.callVoid(method: "DiagExport", params: ["output_path": dest])
-            await MainActor.run { self.bannerMessage = "Diagnostics exported to \(dest)" }
+        let ipc = self.ipc
+        Task.detached {
+            do {
+                try ipc.callVoid(method: "DiagExport", params: ["output_path": dest])
+                await MainActor.run {
+                    self.setBanner(tr("Diagnostics exported to \(dest)", "诊断包已导出至 \(dest)"), kind: .success)
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: dest)])
+                }
+            } catch {
+                await MainActor.run { self.setBanner(error.localizedDescription, kind: .error) }
+            }
         }
     }
 
     func toggleLaunchAgent(_ enabled: Bool) {
         launchAtLogin = enabled
-        // §4.1: macOS registers LaunchAgent via SMAppService
         do {
             let svc = SMAppService.mainApp
             if enabled { try svc.register() } else { try svc.unregister() }
         } catch {
-            bannerMessage = "LaunchAgent update requires signed app bundle: \(error.localizedDescription)"
+            setBanner(
+                tr("Launch at Login requires a signed app bundle: \(error.localizedDescription)", "开机自启需要已签名的应用包：\(error.localizedDescription)"),
+                kind: .info
+            )
         }
     }
 }
 
+// MARK: - Main Dashboard Shell
+
 struct MainDashboardView: View {
     @ObservedObject var model: NearlaneViewModel
+    let onToggleDropDock: () -> Void
     @State private var selection: SidebarSection = .devices
 
     var body: some View {
         NavigationSplitView {
             List(selection: $selection) {
-                Label(String(localized: "mode-fleet"), systemImage: "laptopcomputer.and.iphone")
+                Label(tr("Devices & Send", "设备与传输"), systemImage: "laptopcomputer.and.iphone")
+                    .badge(model.peers.count)
                     .tag(SidebarSection.devices)
-                Label(String(localized: "mode-guest"), systemImage: "person.wave.2")
+                Label(tr("Guest Offers", "访客确认"), systemImage: "person.wave.2")
                     .badge(model.guestOffers.count)
                     .tag(SidebarSection.guestOffers)
-                Label(String(localized: "pair-title"), systemImage: "qrcode")
+                Label(tr("Pair Device", "配对新设备"), systemImage: "qrcode")
                     .tag(SidebarSection.pairing)
-                Label("History", systemImage: "clock.arrow.circlepath")
+                Label(tr("History", "传输历史"), systemImage: "clock.arrow.circlepath")
                     .tag(SidebarSection.history)
-                Label(String(localized: "doctor-title"), systemImage: "stethoscope")
+                Label(tr("Link Doctor", "链路诊断"), systemImage: "stethoscope")
                     .tag(SidebarSection.doctor)
-                Label("Settings", systemImage: "gearshape")
+                Label(tr("Settings", "设置"), systemImage: "gearshape")
                     .tag(SidebarSection.settings)
             }
             .listStyle(.sidebar)
+            .navigationSplitViewColumnWidth(min: 190, ideal: 210)
         } detail: {
             VStack(spacing: 0) {
-                if let banner = model.bannerMessage {
-                    HStack {
-                        Image(systemName: "info.circle")
-                        Text(banner)
+                if model.isStartingDaemon {
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text(tr("Starting local nearlaned engine…", "正在启动本地 nearlaned 引擎…"))
+                            .font(.subheadline)
                         Spacer()
                     }
-                    .padding(10)
-                    .background(Color.accentColor.opacity(0.12))
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(Color.nearlaneVermilion.opacity(0.10))
+                } else if let banner = model.bannerMessage {
+                    HStack(spacing: 10) {
+                        Image(systemName: bannerIcon)
+                            .foregroundStyle(bannerTint)
+                        Text(banner).font(.subheadline)
+                        Spacer()
+                        if model.status == nil {
+                            Button(tr("Start Daemon", "启动引擎")) {
+                                model.restartDaemon()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        } else {
+                            Button {
+                                model.bannerMessage = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption.bold())
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(bannerTint.opacity(0.12))
                 }
 
                 Group {
@@ -201,175 +744,526 @@ struct MainDashboardView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .navigationTitle("Nearlane")
             .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    Button { model.refreshAll() } label: {
-                        Label("Refresh", systemImage: "arrow.clockwise")
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button {
+                        onToggleDropDock()
+                    } label: {
+                        Label(tr("Drop Dock", "悬浮舱"), systemImage: "rectangle.topthird.inset.filled")
+                    }
+                    Button {
+                        model.openReceiveDirectory()
+                    } label: {
+                        Label(tr("Received", "接收目录"), systemImage: "folder")
+                    }
+                    Button {
+                        model.refreshAll(silentDisconnect: false)
+                    } label: {
+                        Label(tr("Refresh", "刷新"), systemImage: "arrow.clockwise")
                     }
                 }
             }
         }
-        .task { model.refreshAll() }
+    }
+
+    private var bannerIcon: String {
+        switch model.bannerKind {
+        case .info: return "info.circle.fill"
+        case .success: return "checkmark.circle.fill"
+        case .error: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    private var bannerTint: Color {
+        switch model.bannerKind {
+        case .info: return Color.nearlaneVermilion
+        case .success: return .green
+        case .error: return .orange
+        }
     }
 }
+
+// MARK: - Devices & Quick Send View
 
 struct DevicesView: View {
     @ObservedObject var model: NearlaneViewModel
+    @State private var isDropTargeted = false
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                if let st = model.status {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(st.device_name).font(.title2.bold())
-                            Text("UDP \(st.listen_port) · \(String(st.device_id.prefix(8)))")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if !st.key_storage.contains("Hardware") {
-                            Label(String(localized: "device-key-software-warning"), systemImage: "exclamationmark.shield")
-                                .font(.caption)
+            VStack(alignment: .leading, spacing: 20) {
+                localDeviceCard
+                quickSendCard
+                discoveredPeersSection
+                fleetSection
+            }
+            .padding(22)
+        }
+    }
+
+    private var localDeviceCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.nearlaneVermilion)
+                        .frame(width: 48, height: 48)
+                    NearDockMark()
+                        .fill(.white)
+                        .frame(width: 30, height: 30)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(model.status?.device_name ?? (Host.current().localizedName ?? "Nearlane"))
+                            .font(.title3.bold())
+                        if let st = model.status {
+                            HStack(spacing: 5) {
+                                Circle().fill(.green).frame(width: 7, height: 7)
+                                Text("UDP \(st.listen_port) · TLS 1.3 mTLS")
+                                    .font(.caption.monospaced())
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.green.opacity(0.14), in: Capsule())
+                            .foregroundStyle(.green)
+                        } else {
+                            Text(tr("Offline", "未连接"))
+                                .font(.caption.bold())
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.orange.opacity(0.18), in: Capsule())
                                 .foregroundStyle(.orange)
                         }
                     }
-                    .padding()
-                    .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
-                }
 
-                Text(String(localized: "mode-fleet")).font(.headline)
-                if model.fleet.isEmpty {
-                    Text(String(localized: "doctor-no-peers")).foregroundStyle(.secondary)
-                } else {
-                    ForEach(model.fleet) { member in
-                        HStack {
-                            Image(systemName: "desktopcomputer")
-                            VStack(alignment: .leading) {
-                                Text(member.device_name).font(.body.weight(.medium))
-                                Text(String(member.spki_hash.prefix(16))).font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        if let addr = model.primaryLanAddress {
+                            Button {
+                                model.copyToPasteboard(addr, label: tr("LAN address", "本机局域网地址"))
+                            } label: {
+                                Label(addr, systemImage: "doc.on.doc")
+                                    .font(.caption.monospaced())
                             }
-                            Spacer()
-                            Button(role: .destructive) {
-                                model.revokeMember(member.spki_hash)
-                            } label: { Text("Revoke") }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
                         }
-                        .padding(10)
-                        .background(.background, in: RoundedRectangle(cornerRadius: 8))
-                        .accessibilityLabel("\(member.device_name)")
+                        if let st = model.status {
+                            Text("· ID \(String(st.device_id.prefix(8)))")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
 
-                Text(String(localized: "mode-guest")).font(.headline)
-                ForEach(model.peers) { peer in
-                    HStack {
-                        Image(systemName: peer.is_fleet_hint ? "checkmark.shield" : "wifi")
-                        VStack(alignment: .leading) {
-                            Text(peer.device_name ?? String(localized: "mode-fleet"))
-                            Text(peer.addresses.first ?? "").font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button(String(localized: "action-send")) {
-                            let panel = NSOpenPanel()
-                            panel.allowsMultipleSelection = true
-                            panel.canChooseDirectories = true
-                            if panel.runModal() == .OK, let addr = peer.addresses.first {
-                                model.sendFiles(to: addr, fleetSPKI: peer.known_spki_hash, urls: panel.urls)
-                            }
-                        }
+                Spacer()
+
+                Button {
+                    model.openReceiveDirectory()
+                } label: {
+                    Label(tr("Open Downloads/Nearlane", "打开接收目录"), systemImage: "folder")
+                }
+                .controlSize(.regular)
+            }
+
+            if let st = model.status {
+                Divider()
+                HStack {
+                    Text(tr("Visibility", "可见性"))
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Picker("", selection: Binding(
+                        get: { st.visibility },
+                        set: { model.setVisibility($0) }
+                    )) {
+                        Text(tr("Everyone", "所有人可见")).tag("Everyone")
+                        Text(tr("Fleet Only", "仅自有设备可见")).tag("FleetOnly")
+                        Text(tr("Stealth", "隐身")).tag("Stealth")
                     }
-                    .padding(10)
-                    .background(.background, in: RoundedRectangle(cornerRadius: 8))
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 340)
+                    Spacer()
+                    Text(tr("Receive folder: ~/Downloads/Nearlane", "保存路径：~/Downloads/Nearlane"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
-            .padding()
+        }
+        .padding(16)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private var quickSendCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label(tr("Quick Direct Send", "快速直连发送"), systemImage: "paperplane.fill")
+                    .font(.headline)
+                    .foregroundStyle(Color.nearlaneVermilion)
+                Spacer()
+                if model.isSending {
+                    ProgressView().controlSize(.small)
+                }
+            }
+
+            HStack(spacing: 10) {
+                TextField(
+                    tr("Target IP:Port (e.g. 192.168.40.12:53318) or click a peer below", "输入目标 IP:端口（如 192.168.40.12:53318）或在下方点选设备"),
+                    text: $model.manualTargetAddr
+                )
+                .textFieldStyle(.roundedBorder)
+
+                Button {
+                    model.pickAndSendFiles(to: model.manualTargetAddr, fleetSPKI: nil)
+                } label: {
+                    Label(tr("Choose Files…", "选择文件…"), systemImage: "doc.badge.plus")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.status == nil || model.manualTargetAddr.trimmingCharacters(in: .whitespaces).isEmpty || model.isSending)
+            }
+
+            // Drag & Drop File Zone
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(
+                        isDropTargeted ? Color.nearlaneVermilion : Color.secondary.opacity(0.35),
+                        style: StrokeStyle(lineWidth: isDropTargeted ? 2 : 1.2, dash: [6, 4])
+                    )
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(isDropTargeted ? Color.nearlaneVermilion.opacity(0.10) : Color.primary.opacity(0.02))
+                    )
+
+                HStack(spacing: 12) {
+                    Image(systemName: "arrow.down.doc")
+                        .font(.title2)
+                        .foregroundStyle(isDropTargeted ? Color.nearlaneVermilion : .secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(tr("Drag files or folders here to send immediately", "将文件或文件夹拖放到此处立即发送"))
+                            .font(.subheadline.weight(.medium))
+                        Text(
+                            model.manualTargetAddr.isEmpty
+                                ? tr("Set a target IP:Port above or pick a nearby device first.", "请先在上方填写目标 IP:端口，或直接拖到下方在线设备卡片上。")
+                                : tr("Ready to send to \(model.manualTargetAddr)", "松手即可直接发送至 \(model.manualTargetAddr)")
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+            }
+            .dropDestination(for: URL.self) { urls, _ in
+                guard !urls.isEmpty else { return false }
+                let addr = model.manualTargetAddr.isEmpty ? (model.peers.first?.addresses.first ?? "") : model.manualTargetAddr
+                model.sendFiles(to: addr, fleetSPKI: nil, urls: urls)
+                return true
+            } isTargeted: { targeted in
+                isDropTargeted = targeted
+            }
+
+            // Quick Text / Clipboard Send
+            HStack(spacing: 10) {
+                TextField(tr("Send quick text snippet or URL…", "发送快捷文本或链接…"), text: $model.textToSend)
+                    .textFieldStyle(.roundedBorder)
+                Button(tr("Send Text", "发送文本")) {
+                    model.sendText(to: model.manualTargetAddr, fleetSPKI: nil, text: model.textToSend)
+                }
+                .disabled(model.status == nil || model.manualTargetAddr.isEmpty || model.textToSend.isEmpty || model.isSending)
+                Button(tr("Send Clipboard", "发送剪贴板")) {
+                    if let clip = NSPasteboard.general.string(forType: .string), !clip.isEmpty {
+                        model.sendText(to: model.manualTargetAddr, fleetSPKI: nil, text: clip, isClipboard: true)
+                    } else {
+                        model.setBanner(tr("Clipboard has no text.", "当前剪贴板中没有文本内容。"), kind: .info)
+                    }
+                }
+                .disabled(model.status == nil || model.manualTargetAddr.isEmpty || model.isSending)
+            }
+        }
+        .padding(16)
+        .background(.quaternary.opacity(0.22), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private var discoveredPeersSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(tr("Nearby Devices (LAN mDNS)", "附近发现的设备（局域网 mDNS）"))
+                    .font(.headline)
+                Spacer()
+                Text(tr("\(model.peers.count) online", "\(model.peers.count) 台在线"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if model.peers.isEmpty {
+                HStack(spacing: 10) {
+                    Image(systemName: "wifi")
+                        .foregroundStyle(.secondary)
+                    Text(tr("No nearby Nearlane devices discovered yet. Ensure both devices are on the same LAN, or enter IP:Port above.", "暂未自动发现附近 Nearlane 设备。请确认双方在同一局域网并打开 Nearlane，或直接在上方输入对方 IP:端口 发送。"))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.quaternary.opacity(0.2), in: RoundedRectangle(cornerRadius: 10))
+            } else {
+                ForEach(model.peers) { peer in
+                    HStack(spacing: 12) {
+                        Image(systemName: peer.is_fleet_hint ? "checkmark.shield.fill" : "laptopcomputer")
+                            .font(.title3)
+                            .foregroundStyle(peer.is_fleet_hint ? Color.nearlaneVermilion : .secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(peer.device_name ?? tr("Fleet Device", "自有设备"))
+                                    .font(.body.weight(.semibold))
+                                Text(peer.is_fleet_hint ? tr("My Fleet", "自有设备") : tr("Guest", "访客"))
+                                    .font(.caption2.bold())
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        (peer.is_fleet_hint ? Color.nearlaneVermilion : Color.secondary).opacity(0.15),
+                                        in: Capsule()
+                                    )
+                            }
+                            Text(peer.addresses.first ?? "")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button(tr("Select", "选为目标")) {
+                            if let addr = peer.addresses.first {
+                                model.manualTargetAddr = addr
+                            }
+                        }
+                        Button(tr("Send Files…", "发送文件…")) {
+                            if let addr = peer.addresses.first {
+                                model.pickAndSendFiles(to: addr, fleetSPKI: peer.known_spki_hash)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .padding(12)
+                    .background(.background, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.08)))
+                    .dropDestination(for: URL.self) { urls, _ in
+                        guard let addr = peer.addresses.first, !urls.isEmpty else { return false }
+                        model.sendFiles(to: addr, fleetSPKI: peer.known_spki_hash, urls: urls)
+                        return true
+                    }
+                }
+            }
+        }
+    }
+
+    private var fleetSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(tr("My Fleet (Pinned ECDSA P-256)", "自有设备名册（固定 ECDSA P-256 证书）"))
+                .font(.headline)
+
+            if model.fleet.isEmpty {
+                Text(tr("No paired Fleet devices yet. Open Pair Device to link your phone or workstation.", "暂无已配对的自有设备，可前往左侧「配对新设备」扫码绑定。"))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(model.fleet) { member in
+                    let isSelf = member.spki_hash == model.status?.spki_hash
+                    HStack(spacing: 12) {
+                        Image(systemName: isSelf ? "desktopcomputer" : "checkmark.seal.fill")
+                            .foregroundStyle(isSelf ? .secondary : Color.nearlaneVermilion)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(member.device_name).font(.body.weight(.medium))
+                                if isSelf {
+                                    Text(tr("This Mac", "本机"))
+                                        .font(.caption2.bold())
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.secondary.opacity(0.16), in: Capsule())
+                                }
+                            }
+                            Text(String(member.spki_hash.prefix(24)) + "…")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if !isSelf {
+                            Button(role: .destructive) {
+                                model.revokeMember(member.spki_hash)
+                            } label: {
+                                Text(tr("Revoke", "吊销"))
+                            }
+                        }
+                    }
+                    .padding(12)
+                    .background(.background, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.08)))
+                    .dropDestination(for: URL.self) { urls, _ in
+                        guard !isSelf, !urls.isEmpty else { return false }
+                        model.enqueueOffline(urls, forFleet: member)
+                        return true
+                    }
+                }
+            }
         }
     }
 }
+
+// MARK: - Guest Offers View
 
 struct GuestOffersView: View {
     @ObservedObject var model: NearlaneViewModel
 
     var body: some View {
-        List(model.guestOffers) { offer in
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text(offer.peer_name).font(.headline)
-                    Spacer()
-                    Text(offer.sas_code)
-                        .font(.system(.title3, design: .monospaced).bold())
-                        .padding(.horizontal, 8).padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.15), in: Capsule())
-                }
-                Text(String(localized: "guest-verify-warning")).font(.caption).foregroundStyle(.secondary)
-                if offer.has_executable {
-                    Label(String(localized: "guest-executable-warning"), systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red).font(.caption.bold())
-                }
-                ForEach(offer.top_level_names, id: \.self) { rawName in
-                    let safe = sanitizeDisplayFilename(rawName)
-                    let url = URL(fileURLWithPath: safe)
+        if model.guestOffers.isEmpty {
+            ContentUnavailableView(
+                tr("No Pending Guest Transfers", "暂无待确认的访客传入请求"),
+                systemImage: "person.wave.2",
+                description: Text(tr("Incoming transfers from unpaired nearby devices will appear here with a 6-digit SAS verification code.", "来自未配对附近设备的传入文件会在此显示 6 位 SAS 比对码，由你确认接收或拒绝。"))
+            )
+        } else {
+            List(model.guestOffers) { offer in
+                VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text(url.deletingPathExtension().lastPathComponent)
-                        if !url.pathExtension.isEmpty {
-                            Text(".\(url.pathExtension)")
-                                .font(.caption.monospaced().bold())
-                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                .background(Color.orange.opacity(0.2), in: Capsule())
+                        Text(offer.peer_name).font(.headline)
+                        Spacer()
+                        Text("SAS \(offer.sas_code)")
+                            .font(.system(.title3, design: .monospaced).bold())
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 3)
+                            .background(Color.nearlaneVermilion.opacity(0.16), in: Capsule())
+                            .foregroundStyle(Color.nearlaneVermilion)
+                    }
+                    Text(tr("Compare this 6-digit verification code on both devices before accepting.", "接受前请在两台设备上核对 6 位比对码是否一致，以防局域网中间人攻击。"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if offer.has_executable {
+                        Label(tr("Contains executable file — macOS quarantine attribute will be strictly enforced.", "包含可执行文件，落盘后将强制保留系统隔离标记。"), systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .font(.caption.bold())
+                    }
+                    ForEach(offer.top_level_names, id: \.self) { rawName in
+                        let safe = sanitizeDisplayFilename(rawName)
+                        let url = URL(fileURLWithPath: safe)
+                        HStack {
+                            Text(url.deletingPathExtension().lastPathComponent)
+                            if !url.pathExtension.isEmpty {
+                                Text(".\(url.pathExtension)")
+                                    .font(.caption.monospaced().bold())
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.2), in: Capsule())
+                            }
+                        }
+                    }
+                    Text("\(offer.total_entries) \(tr("items", "项")) · \(formatBinaryBytes(offer.total_bytes))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        Button(tr("Accept", "接受")) {
+                            model.respondGuest(offerID: offer.offer_id, accept: true, block: false)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button(tr("Decline", "拒绝")) {
+                            model.respondGuest(offerID: offer.offer_id, accept: false, block: false)
+                        }
+                        Button(tr("Block Device", "屏蔽设备"), role: .destructive) {
+                            model.respondGuest(offerID: offer.offer_id, accept: false, block: true)
                         }
                     }
                 }
-                Text("\(offer.total_entries) items · \(formatBinaryBytes(offer.total_bytes))").font(.caption)
-                HStack {
-                    Button(String(localized: "guest-accept")) {
-                        model.respondGuest(offerID: offer.offer_id, accept: true, block: false)
-                    }.buttonStyle(.borderedProminent)
-                    Button(String(localized: "guest-decline")) {
-                        model.respondGuest(offerID: offer.offer_id, accept: false, block: false)
-                    }
-                    Button(String(localized: "guest-block"), role: .destructive) {
-                        model.respondGuest(offerID: offer.offer_id, accept: false, block: true)
-                    }
-                }
+                .padding(.vertical, 8)
             }
-            .padding(.vertical, 6)
         }
     }
 }
+
+// MARK: - Pairing View
 
 struct PairingView: View {
     @ObservedObject var model: NearlaneViewModel
 
     var body: some View {
-        VStack(spacing: 18) {
-            Text(String(localized: "pair-title")).font(.title2.bold())
-            Button("Open 120s Pairing Window") { model.openPairing() }
-                .buttonStyle(.borderedProminent)
+        ScrollView {
+            VStack(spacing: 20) {
+                VStack(spacing: 12) {
+                    Text(tr("Pair a New Fleet Device", "配对新自有设备"))
+                        .font(.title2.bold())
+                    Text(tr("Open a 120-second encrypted pairing window so another Nearlane device can scan or paste the URI.", "开启 120 秒限时加密配对窗口，在另一台 Nearlane 设备上扫码或粘贴配对链接即可免确认互传。"))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 520)
 
-            if let p = model.pairing {
-                if let qrImage = generateQRCode(from: p.qr_uri) {
-                    Image(nsImage: qrImage)
-                        .interpolation(.none)
-                        .resizable()
-                        .frame(width: 200, height: 200)
-                        .accessibilityLabel("Nearlane QR pairing code")
+                    Button(tr("Open 120s Pairing Window", "开启 120 秒配对窗口")) {
+                        model.openPairing()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(model.status == nil)
+
+                    if let p = model.pairing {
+                        if let qrImage = generateQRCode(from: p.qr_uri) {
+                            Image(nsImage: qrImage)
+                                .interpolation(.none)
+                                .resizable()
+                                .frame(width: 210, height: 210)
+                                .padding(12)
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
+                                .accessibilityLabel("Nearlane QR pairing code")
+                        }
+                        HStack {
+                            Text(p.qr_uri)
+                                .font(.caption.monospaced())
+                                .lineLimit(2)
+                                .textSelection(.enabled)
+                            Button(tr("Copy", "复制")) {
+                                model.copyToPasteboard(p.qr_uri, label: tr("pairing URI", "配对链接"))
+                            }
+                        }
+                        .frame(maxWidth: 560)
+                    }
                 }
-                Text(p.qr_uri).font(.caption.monospaced()).textSelection(.enabled)
-            }
+                .padding(20)
+                .frame(maxWidth: 620)
+                .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 14))
 
-            Divider()
-            HStack {
-                TextField("nearlane://pair?v=1&...", text: $model.joinQRInput)
-                    .textFieldStyle(.roundedBorder)
-                Button("Join Fleet") { model.joinPairingQR() }
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(tr("Join Another Device's Fleet", "加入另一台设备的自有设备名册"))
+                        .font(.headline)
+                    TextField("nearlane://pair?v=1&spki=...", text: $model.joinQRInput)
+                        .textFieldStyle(.roundedBorder)
+                    HStack {
+                        TextField(tr("Optional IP:Port override (leave blank to auto-detect)", "可选：指定 IP:端口（留空自动识别）"), text: $model.joinAddrOverride)
+                            .textFieldStyle(.roundedBorder)
+                        Button(tr("Join Fleet", "加入配对")) {
+                            model.joinPairingQR()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.status == nil || model.joinQRInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                }
+                .padding(20)
+                .frame(maxWidth: 620)
+                .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 14))
             }
-            .frame(maxWidth: 520)
+            .padding(24)
+            .frame(maxWidth: .infinity)
         }
-        .padding()
     }
 
     private func generateQRCode(from string: String) -> NSImage? {
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(string.utf8)
+        filter.correctionLevel = "M"
         guard let output = filter.outputImage else { return nil }
         let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
         let rep = NSCIImageRep(ciImage: scaled)
@@ -379,77 +1273,271 @@ struct PairingView: View {
     }
 }
 
+// MARK: - History View
+
 struct HistoryView: View {
     @ObservedObject var model: NearlaneViewModel
+
     var body: some View {
-        List(model.history) { item in
-            HStack {
-                Image(systemName: item.direction == "send" ? "arrow.up.circle" : "arrow.down.circle")
-                VStack(alignment: .leading) {
-                    Text("\(item.peer_name) (\(item.trust_mode))").font(.body.weight(.medium))
-                    Text("\(item.committed_entries) saved, \(item.rejected_entries) rejected · \(formatBinaryBytes(item.total_bytes))")
-                        .font(.caption).foregroundStyle(.secondary)
+        if model.history.isEmpty {
+            ContentUnavailableView(
+                tr("No Transfer History Yet", "暂无传输记录"),
+                systemImage: "clock.arrow.circlepath",
+                description: Text(tr("Completed sends and received files will appear here.", "完成发送或接收的文件记录会保存在本地数据库并在此展示。"))
+            )
+        } else {
+            List(model.history) { item in
+                HStack(spacing: 12) {
+                    Image(systemName: item.direction == "send" ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(item.direction == "send" ? Color.nearlaneVermilion : .green)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(item.peer_name) · \(item.trust_mode)")
+                            .font(.body.weight(.medium))
+                        Text(tr(
+                            "\(item.committed_entries) saved, \(item.rejected_entries) rejected · \(formatBinaryBytes(item.total_bytes))",
+                            "已保存 \(item.committed_entries) 项，拒收 \(item.rejected_entries) 项 · \(formatBinaryBytes(item.total_bytes))"
+                        ))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if let dest = item.dest_path, !dest.isEmpty {
+                        Button(tr("Show in Finder", "在 Finder 中显示")) {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: dest)])
+                        }
+                        .controlSize(.small)
+                    }
+                    Text(item.status)
+                        .font(.caption.bold())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.secondary.opacity(0.14), in: Capsule())
                 }
-                Spacer()
-                Text(item.status).font(.caption)
+                .padding(.vertical, 4)
             }
         }
     }
 }
+
+// MARK: - Link Doctor View
 
 struct LinkDoctorView: View {
     @ObservedObject var model: NearlaneViewModel
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(String(localized: "doctor-title")).font(.title2.bold())
-            if let doc = model.doctor {
-                Text("UDP Port: \(doc.listen_port) · Discovered Peers: \(doc.discovered_peer_count)")
-                ForEach(doc.issues) { issue in
-                    HStack {
-                        Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
-                        Text(LocalizedStringKey(issue.i18n_key))
-                        Spacer()
-                        if issue.fix_action == "OpenLocalNetworkSettings" {
-                            Button(String(localized: "doctor-action-open-permission")) {
-                                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork") {
-                                    NSWorkspace.shared.open(url)
-                                }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack {
+                    Text(tr("Link Doctor", "链路诊断")).font(.title2.bold())
+                    Spacer()
+                    Button(tr("Export Diagnostics Bundle", "导出诊断包")) {
+                        model.exportDiagnostics()
+                    }
+                    .disabled(model.status == nil)
+                }
+
+                if let doc = model.doctor {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(tr("Listening UDP Port: \(doc.listen_port) · Discovered Peers: \(doc.discovered_peer_count)", "监听 UDP 端口：\(doc.listen_port) · 已发现设备：\(doc.discovered_peer_count)"))
+                            .font(.subheadline.weight(.medium))
+
+                        ForEach(doc.interfaces) { iface in
+                            HStack {
+                                Image(systemName: iface.kind.lowercased().contains("wifi") ? "wifi" : "network")
+                                    .foregroundStyle(Color.nearlaneVermilion)
+                                Text(iface.name).font(.body.monospaced().bold())
+                                Text("(\(iface.kind))").foregroundStyle(.secondary)
+                                Spacer()
+                                Text("\(iface.ip):\(doc.listen_port)").font(.body.monospaced())
                             }
+                            .padding(10)
+                            .background(.background, in: RoundedRectangle(cornerRadius: 8))
                         }
                     }
+                    .padding(14)
+                    .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 12))
+
+                    if !doc.issues.isEmpty {
+                        Text(tr("Diagnostic Hints", "检测提示")).font(.headline)
+                        ForEach(doc.issues) { issue in
+                            HStack(spacing: 10) {
+                                Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
+                                Text(localizedDoctorIssue(issue.i18n_key, port: doc.listen_port))
+                                    .font(.subheadline)
+                                Spacer()
+                                if issue.fix_action == "OpenLocalNetworkSettings" {
+                                    Button(tr("Open Local Network Settings", "打开本地网络权限设置")) {
+                                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork") {
+                                            NSWorkspace.shared.open(url)
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(12)
+                            .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 10))
+                        }
+                    }
+                } else {
+                    Text(tr("Daemon is offline. Start nearlaned to run Link Doctor.", "后台引擎未运行，请先启动本地引擎。"))
+                        .foregroundStyle(.secondary)
                 }
             }
-            Spacer()
-            Button(String(localized: "action-export-diag")) { model.exportDiagnostics() }
+            .padding(22)
         }
-        .padding()
+    }
+
+    private func localizedDoctorIssue(_ key: String, port: UInt16) -> String {
+        switch key {
+        case "doctor-issue-vpn":
+            return tr("An active VPN interface may be intercepting local subnet routes.", "已启用的 VPN 网卡可能接管了局域网路由。")
+        case "doctor-no-peers":
+            return tr("No nearby devices detected on local interfaces.", "本地网卡上暂未发现附近设备。")
+        case "doctor-issue-firewall":
+            return tr("Local firewall may be blocking UDP port \(port) or mDNS (UDP 5353).", "本地防火墙可能拦截了 UDP 端口 \(port) 或 mDNS（UDP 5353）。")
+        case "doctor-issue-local-network-permission":
+            return tr("Local Network permission may need to be enabled in macOS Privacy settings.", "请在 macOS「隐私与安全性 → 本地网络」中允许 Nearlane 访问本地网络。")
+        default:
+            return key
+        }
     }
 }
 
+// MARK: - Settings View
+
 struct SettingsView: View {
     @ObservedObject var model: NearlaneViewModel
+
     var body: some View {
         Form {
-            Section("Visibility") {
+            Section(tr("Local Engine", "本地引擎")) {
                 HStack {
-                    Button(String(localized: "visibility-everyone")) { model.setVisibility("Everyone") }
-                    Button(String(localized: "visibility-fleet-only")) { model.setVisibility("FleetOnly") }
-                    Button(String(localized: "visibility-stealth")) { model.setVisibility("Stealth") }
+                    Text(tr("IPC Endpoint", "本地 IPC 套接字"))
+                    Spacer()
+                    Text(NearlaneIPCClient.shared.defaultEndpoint())
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                HStack {
+                    Text(tr("Receive Directory", "文件接收目录"))
+                    Spacer()
+                    Button(tr("Show in Finder", "在 Finder 中打开")) {
+                        model.openReceiveDirectory()
+                    }
+                }
+                Button(tr("Restart Local Daemon (nearlaned)", "重启本地引擎 (nearlaned)")) {
+                    model.restartDaemon()
                 }
             }
-            Section("System Integration") {
-                Toggle("Start Nearlane Agent at Login (SMAppService)", isOn: Binding(
+
+            Section(tr("Visibility", "发现可见性")) {
+                HStack {
+                    Button(tr("Everyone", "所有人可见")) { model.setVisibility("Everyone") }
+                    Button(tr("Fleet Only", "仅自有设备可见")) { model.setVisibility("FleetOnly") }
+                    Button(tr("Stealth", "隐身")) { model.setVisibility("Stealth") }
+                }
+            }
+
+            Section(tr("System Integration", "系统集成")) {
+                Toggle(tr("Start Nearlane at Login (SMAppService)", "开机自动启动 Nearlane (SMAppService)"), isOn: Binding(
                     get: { model.launchAtLogin },
                     set: { model.toggleLaunchAgent($0) }
                 ))
             }
-            Section("Updates") {
-                Button(String(localized: "action-check-updates")) {
-                    model.bannerMessage = "Manual update check uses isolated nearlane-updater (Sparkle 2)."
+
+            Section(tr("Updates", "更新")) {
+                Button(tr("Check for Updates", "检查更新")) {
+                    model.setBanner(tr("Nearlane never phones home automatically. Visit GitHub Releases to check for updates.", "Nearlane 默认零公网连接；如需检查更新可前往 GitHub Releases 页面。"), kind: .info)
                 }
             }
         }
         .formStyle(.grouped)
         .padding()
+    }
+}
+
+// MARK: - Non-Activating Floating Drop Dock View
+
+struct FloatingDropDockView: View {
+    @ObservedObject var model: NearlaneViewModel
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.nearlaneVermilion)
+                        .frame(width: 26, height: 26)
+                    NearDockMark().fill(.white).frame(width: 16, height: 16)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(tr("Nearlane Drop Dock", "Nearlane 悬浮舱"))
+                        .font(.caption.bold())
+                    Text(tr("Drop files onto any target device", "将文件拖放到任意目标设备"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(action: onClose) {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            if model.peers.isEmpty && model.fleet.count <= 1 {
+                HStack(spacing: 8) {
+                    Image(systemName: "wifi").foregroundStyle(.secondary)
+                    Text(tr("Waiting for nearby LAN devices…", "正在等待附近局域网设备上线…"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 68)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(model.peers) { peer in
+                            VStack(spacing: 4) {
+                                Image(systemName: "laptopcomputer").font(.title3)
+                                Text(peer.device_name ?? tr("Device", "设备"))
+                                    .font(.caption.bold()).lineLimit(1)
+                                Text(tr("Online", "在线"))
+                                    .font(.caption2).foregroundStyle(.green)
+                            }
+                            .frame(width: 92, height: 74)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                            .dropDestination(for: URL.self) { items, _ in
+                                guard let addr = peer.addresses.first else { return false }
+                                model.sendFiles(to: addr, fleetSPKI: peer.known_spki_hash, urls: items)
+                                return true
+                            }
+                        }
+                        ForEach(model.fleet.filter { $0.spki_hash != model.status?.spki_hash }) { member in
+                            VStack(spacing: 4) {
+                                Image(systemName: "tray.and.arrow.down").font(.title3)
+                                Text(member.device_name).font(.caption.bold()).lineLimit(1)
+                                Text(tr("Offline Staged", "离线暂存"))
+                                    .font(.caption2).foregroundStyle(.orange)
+                            }
+                            .frame(width: 92, height: 74)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                            .dropDestination(for: URL.self) { items, _ in
+                                model.enqueueOffline(items, forFleet: member)
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.nearlaneVermilion.opacity(0.35), lineWidth: 1)
+        )
     }
 }

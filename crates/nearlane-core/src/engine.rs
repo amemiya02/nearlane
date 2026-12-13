@@ -211,14 +211,29 @@ impl NearlaneEngine {
 
         // Server accepts Fleet, Guest, and Pairing connections; trust level is classified per-peer SPKI!
         let bind_addr = SocketAddr::new(cfg.bind_ip, settings.listen_port);
-        let endpoint = create_server_endpoint(
+        let endpoint = match create_server_endpoint(
             bind_addr,
             identity.clone(),
             &settings.device_name,
             TrustPolicy::AcceptAnyP256,
             vec![ALPN_TRANSFER.to_vec(), ALPN_PAIR.to_vec()],
             &tuning,
-        )?;
+        ) {
+            Ok(ep) => ep,
+            Err(_) if cfg.listen_port.is_none() && settings.listen_port != 0 => {
+                // Default UDP 53318 busy -> transparently fall back to ephemeral port
+                let fallback_addr = SocketAddr::new(cfg.bind_ip, 0);
+                create_server_endpoint(
+                    fallback_addr,
+                    identity.clone(),
+                    &settings.device_name,
+                    TrustPolicy::AcceptAnyP256,
+                    vec![ALPN_TRANSFER.to_vec(), ALPN_PAIR.to_vec()],
+                    &tuning,
+                )?
+            }
+            Err(e) => return Err(e.into()),
+        };
         let listen_addr = endpoint.local_addr()?;
 
         let discovery_cfg = Arc::new(RwLock::new(DiscoveryConfig {
