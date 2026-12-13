@@ -158,6 +158,43 @@ final class NearlaneMobileCoordinator: ObservableObject {
     }
 }
 
+private extension Color {
+    static let nearlaneVermilion = Color(red: 217.0 / 255.0, green: 59.0 / 255.0, blue: 24.0 / 255.0)
+    static let nearlaneVermilionLight = Color(red: 240.0 / 255.0, green: 84.0 / 255.0, blue: 50.0 / 255.0)
+}
+
+/// Canonical Near Dock vector mark (17-anchor C1-tangent bridge, normalized to 256×256).
+struct NearDockMark: Shape {
+    func path(in rect: CGRect) -> Path {
+        let s = min(rect.width, rect.height) / 256.0
+        let ox = rect.minX + (rect.width - 256.0 * s) / 2.0
+        let oy = rect.minY + (rect.height - 256.0 * s) / 2.0
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: ox + x * s, y: oy + y * s)
+        }
+        var p = Path()
+        p.move(to: pt(46, 124))
+        p.addLine(to: pt(98, 124))
+        p.addArc(center: pt(98, 98), radius: 26 * s, startAngle: .degrees(90), endAngle: .degrees(0), clockwise: true)
+        p.addLine(to: pt(124, 46))
+        p.addArc(center: pt(144, 46), radius: 20 * s, startAngle: .degrees(180), endAngle: .degrees(270), clockwise: false)
+        p.addLine(to: pt(210, 26))
+        p.addArc(center: pt(210, 46), radius: 20 * s, startAngle: .degrees(270), endAngle: .degrees(0), clockwise: false)
+        p.addLine(to: pt(230, 112))
+        p.addArc(center: pt(210, 112), radius: 20 * s, startAngle: .degrees(0), endAngle: .degrees(90), clockwise: false)
+        p.addLine(to: pt(158, 132))
+        p.addArc(center: pt(158, 158), radius: 26 * s, startAngle: .degrees(270), endAngle: .degrees(180), clockwise: true)
+        p.addLine(to: pt(132, 210))
+        p.addArc(center: pt(112, 210), radius: 20 * s, startAngle: .degrees(0), endAngle: .degrees(90), clockwise: false)
+        p.addLine(to: pt(46, 230))
+        p.addArc(center: pt(46, 210), radius: 20 * s, startAngle: .degrees(90), endAngle: .degrees(180), clockwise: false)
+        p.addLine(to: pt(26, 144))
+        p.addArc(center: pt(46, 144), radius: 20 * s, startAngle: .degrees(180), endAngle: .degrees(270), clockwise: false)
+        p.closeSubpath()
+        return p
+    }
+}
+
 struct NearlaneiOSRootView: View {
     @ObservedObject var coordinator: NearlaneMobileCoordinator
     @State private var visibility: Int = 0
@@ -169,11 +206,11 @@ struct NearlaneiOSRootView: View {
                     HStack(spacing: 14) {
                         ZStack {
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(LinearGradient(colors: [Color(red: 0.05, green: 0.09, blue: 0.17), Color(red: 0.08, green: 0.14, blue: 0.26)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                                .fill(Color.nearlaneVermilion)
                                 .frame(width: 48, height: 48)
-                            Image(systemName: coordinator.isListeningForeground ? "antenna.radiowaves.left.and.right" : "pause.circle")
-                                .font(.title2)
-                                .foregroundStyle(.cyan)
+                            NearDockMark()
+                                .fill(.white)
+                                .frame(width: 30, height: 30)
                         }
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
@@ -181,8 +218,8 @@ struct NearlaneiOSRootView: View {
                                 Text("UDP 53318")
                                     .font(.caption2.monospaced())
                                     .padding(.horizontal, 6).padding(.vertical, 2)
-                                    .background(Color.cyan.opacity(0.16), in: Capsule())
-                                    .foregroundStyle(.cyan)
+                                    .background(Color.nearlaneVermilionLight.opacity(0.18), in: Capsule())
+                                    .foregroundStyle(Color.nearlaneVermilionLight)
                             }
                             Text(String(localized: "device-ios-open-required"))
                                 .font(.caption)
@@ -212,7 +249,7 @@ struct NearlaneiOSRootView: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     } icon: {
-                        Image(systemName: "lock.shield.fill").foregroundStyle(.blue)
+                        Image(systemName: "lock.shield.fill").foregroundStyle(Color.nearlaneVermilionLight)
                     }
                     NavigationLink {
                         Text(String(localized: "pair-title"))
@@ -261,5 +298,6 @@ struct NearlaneiOSRootView: View {
             }
             .navigationTitle(String(localized: "app-name"))
         }
+        .tint(Color.nearlaneVermilionLight)
     }
 }

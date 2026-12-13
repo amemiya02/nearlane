@@ -19,9 +19,11 @@ Fast multi-path QUIC mTLS 1.3 transfers, atomic power-loss-durable commits, and 
 [![CI](https://github.com/amemiya02/nearlane/actions/workflows/ci.yml/badge.svg)](https://github.com/amemiya02/nearlane/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/amemiya02/nearlane?color=d93b18)](https://github.com/amemiya02/nearlane/releases/latest)
 [![License](https://img.shields.io/badge/license-Apache--2.0-14161a)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-Edition%202024-d93b18)](Cargo.toml)
-[![Network](https://img.shields.io/badge/egress-zero%20public%20internet-14161a)](#security--threat-model)
-[![i18n](https://img.shields.io/badge/i18n-English%20%7C%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-475569)](i18n/GLOSSARY.md)
+[![Rust](https://img.shields.io/badge/Rust-Edition%202024-d93b18?logo=rust&logoColor=white)](Cargo.toml)
+[![QUIC](https://img.shields.io/badge/QUIC-mTLS%201.3-14161a)](crates/nearlane-transport)
+[![Swift](https://img.shields.io/badge/Swift-macOS%20%C2%B7%20iOS-14161a?logo=swift&logoColor=white)](platforms/macos)
+[![Kotlin](https://img.shields.io/badge/Kotlin-Android-14161a?logo=kotlin&logoColor=white)](platforms/android)
+[![Native Desktop](https://img.shields.io/badge/C%2B%2B23%20%C2%B7%20GTK4-Windows%20%C2%B7%20Linux-14161a)](platforms/linux)
 
 **English** · [简体中文](README.zh-CN.md)
 
