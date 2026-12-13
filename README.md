@@ -89,7 +89,7 @@ Prebuilt binaries for every platform are published on [**GitHub Releases**](http
 | --- | --- | --- |
 | **macOS** (Apple Silicon) | `Nearlane-<ver>-macos-arm64.dmg` / `.zip` | Includes `Nearlane.app` (with Agent &amp; Share Extension), `nearlaned`, `nearlane`, `nearlane-thumb`. First launch: *System Settings → Privacy &amp; Security → Open Anyway* (unsigned ad-hoc build) and grant **Local Network** permission. |
 | **iOS 26+** (ARM64) | `Nearlane-<ver>-ios.ipa` | Unsigned `.ipa` ready for AltStore, SideStore, TrollStore, or Xcode re-signing. Includes Share Extension &amp; Live Activity Widget Extension. |
-| **Windows 11 / 10** (x64) | `Nearlane-<ver>-windows-x64.zip` | Includes `nearlaned.exe`, `nearlane.exe`, `nearlane-thumb.exe`, `nearlane_ipc.dll`, C++23 `Nearlane.Agent.exe`, `Nearlane.ShellExt.dll`, Sparse MSIX manifest, and firewall/Win10 installer script. |
+| **Windows 11 / 10** (x64) | `Nearlane-<ver>-windows-x64-setup.exe`<br>`Nearlane-<ver>-windows-x64.zip` | Self-contained WinUI 3 desktop app (`Nearlane.exe`, auto-starts bundled `nearlaned.exe`, zero .NET/WinAppSDK prerequisites), plus CLI (`cli\nearlane.exe`), `Nearlane.Agent.exe`, `Nearlane.ShellExt.dll`, and firewall script. |
 | **Linux** (x86_64 &amp; ARM64) | `Nearlane-<ver>-linux-x86_64.tar.gz` · `linux-arm64.tar.gz` | Includes `nearlaned`, `nearlane`, `nearlane-thumb`, GTK4/Libadwaita `nearlane-linux` (x86_64), `nearlaned.service`, `.desktop`, Nautilus &amp; Dolphin extensions. |
 | **Android 11+** (API 30+) | `Nearlane-<ver>-android.apk` | Sideloadable APK embedding `libnearlane_ffi.so` (`arm64-v8a`), `connectedDevice` Foreground Service, Direct Share, and Quick Settings Tile. |
 

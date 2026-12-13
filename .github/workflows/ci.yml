@@ -37,6 +37,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
       - name: Build Rust daemon, CLI, thumb & C ABI DLL
         run: cargo build --release -p nearlane-daemon -p nearlane-ipc -p nearlane-thumb
       - name: Build C++23 Agent & IExplorerCommand Shell Extension
@@ -45,6 +48,8 @@ jobs:
           cmake --build build/win-agent --config Release
           cmake -S platforms/windows/Nearlane.ShellExt -B build/win-shellext -A x64
           cmake --build build/win-shellext --config Release
+      - name: Build self-contained WinUI 3 desktop app (Nearlane.exe)
+        run: dotnet publish platforms/windows/Nearlane.App/Nearlane.App.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained true -o build/win-app
 
   macos-app:
     runs-on: macos-15

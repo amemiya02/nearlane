@@ -103,6 +103,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
       - name: Build Rust daemon, CLI, thumb & C ABI DLL
         run: cargo build --release -p nearlane-daemon -p nearlane-ipc -p nearlane-thumb
       - name: Build C++23 Agent & IExplorerCommand Shell Extension
@@ -111,22 +114,55 @@ jobs:
           cmake --build build/win-agent --config Release
           cmake -S platforms/windows/Nearlane.ShellExt -B build/win-shellext -A x64
           cmake --build build/win-shellext --config Release
-      - name: Package & upload Windows x64 zip
+      - name: Build self-contained WinUI 3 desktop app (Nearlane.exe)
+        run: dotnet publish platforms/windows/Nearlane.App/Nearlane.App.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained true -o build/win-app
+      - name: Package & upload Windows x64 portable zip and installer exe
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $ver = "${{ needs.resolve-version.outputs.version }}"
           $tag = "${{ needs.resolve-version.outputs.tag }}"
-          $stage = "nearlane-$ver-windows-x64"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item target/release/nearlaned.exe, target/release/nearlane.exe, target/release/nearlane-thumb.exe, target/release/nearlane_ipc.dll $stage/
+          $stage = Join-Path (Get-Location) "nearlane-$ver-windows-x64"
+          $dist = Join-Path (Get-Location) "dist"
+          New-Item -ItemType Directory -Force -Path $stage, (Join-Path $stage "cli"), $dist | Out-Null
+
+          # Copy self-contained WinUI 3 Nearlane.exe + Windows App SDK & .NET runtime
+          Copy-Item -Path "build/win-app/*" -Destination $stage -Recurse -Force
+          # Copy Rust daemon, thumb worker, C ABI DLL, and place CLI under cli\ to avoid NTFS collision with Nearlane.exe
+          Copy-Item target/release/nearlaned.exe, target/release/nearlane-thumb.exe, target/release/nearlane_ipc.dll $stage/
+          Copy-Item target/release/nearlane.exe (Join-Path $stage "cli/nearlane.exe")
+          # Copy native Agent, Explorer Shell Extension, scripts, and docs
           Copy-Item build/win-agent/Release/Nearlane.Agent.exe $stage/
           Copy-Item build/win-shellext/Release/Nearlane.ShellExt.dll $stage/
           Copy-Item platforms/windows/Nearlane.ShellExt/AppxManifest.xml, platforms/windows/Nearlane.ShellExt/install-win10-verb-and-firewall.ps1 $stage/
-          Copy-Item platforms/windows/Nearlane.App/Assets/Nearlane.ico $stage/
           Copy-Item LICENSE, README.md, README.zh-CN.md $stage/
-          $zip = "Nearlane-$ver-windows-x64.zip"
+
+          if (-not (Test-Path (Join-Path $stage "Nearlane.exe"))) {
+            throw "Nearlane.exe missing from staging directory!"
+          }
+
+          $zip = Join-Path $dist "Nearlane-$ver-windows-x64.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
-          gh release upload $tag $zip --clobber
+
+          # Build Windows installer (Nearlane-<ver>-windows-x64-setup.exe) via Inno Setup 6
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=$ver" "/DSourceDir=$stage" "/DOutputDir=$dist" "platforms/windows/installer/nearlane.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+          $setupExe = Join-Path $dist "Nearlane-$ver-windows-x64-setup.exe"
+          if (-not (Test-Path $setupExe)) {
+            throw "Installer exe missing: $setupExe"
+          }
+
+          gh release upload $tag $zip $setupExe --clobber
 
   android-apk:
     needs: resolve-version

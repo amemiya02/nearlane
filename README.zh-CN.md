@@ -89,7 +89,7 @@ Nearlane 围绕四条硬性工程不变量构建：
 | --- | --- | --- |
 | **macOS**（Apple Silicon） | `Nearlane-<ver>-macos-arm64.dmg` / `.zip` | 内含 `Nearlane.app`（含常驻 Agent 与分享扩展）及 `nearlaned`、`nearlane`、`nearlane-thumb`。首次启动未公证版本需在 *系统设置 → 隐私与安全性 → 仍要打开* 放行并授予**本地网络**权限。 |
 | **iOS 26+**（ARM64） | `Nearlane-<ver>-ios.ipa` | 未签名 `.ipa` 安装包（内含主程序、Share Extension 与灵动岛小组件扩展），支持 AltStore / SideStore / TrollStore 或 Xcode 自签安装。 |
-| **Windows 11 / 10**（x64） | `Nearlane-<ver>-windows-x64.zip` | 内含 `nearlaned.exe`、`nearlane.exe`、`nearlane-thumb.exe`、`nearlane_ipc.dll`、C++23 `Nearlane.Agent.exe`、`Nearlane.ShellExt.dll`、Sparse MSIX 清单与防火墙配置脚本。 |
+| **Windows 11 / 10**（x64） | `Nearlane-<ver>-windows-x64-setup.exe`<br>`Nearlane-<ver>-windows-x64.zip` | 独立自包含 WinUI 3 桌面客户端（`Nearlane.exe`，双击即用、自动启动内置 `nearlaned.exe`，无需预装 .NET / WinAppSDK），另含命令行工具（`cli\nearlane.exe`）、`Nearlane.Agent.exe`、`Nearlane.ShellExt.dll` 与防火墙配置脚本。 |
 | **Linux**（x86_64 &amp; ARM64） | `Nearlane-<ver>-linux-x86_64.tar.gz` · `linux-arm64.tar.gz` | 内含 `nearlaned`、`nearlane`、`nearlane-thumb`、GTK4/Libadwaita 图形客户端 `nearlane-linux`（x86_64）、`systemd --user` 单元与 Nautilus / Dolphin 扩展。 |
 | **Android 11+**（API 30+） | `Nearlane-<ver>-android.apk` | 内置 `libnearlane_ffi.so`（`arm64-v8a`）、`connectedDevice` 前台服务、Direct Share 与快捷设置磁贴，可直接侧载安装。 |
 

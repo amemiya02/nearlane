@@ -1,27 +1,36 @@
+using System.Diagnostics;
+using System.Net.Http;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using Microsoft.UI.Composition.SystemBackdrops;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Windows.ApplicationModel.DataTransfer;
+using Windows.Graphics;
 using Windows.Graphics.Imaging;
 using Windows.Storage;
 using Windows.Storage.Pickers;
-using Windows.Storage.Streams;
 using Windows.System;
 using WinRT.Interop;
 
 namespace Nearlane.App;
 
 /// <summary>
-/// Nearlane WinUI 3 main window (C# 15 / .NET 11 Native AOT, §3.3, §4.1, §7.2).
-/// Supports 4-category sending (Files / Folder / Text / Clipboard), staged selection queue,
-/// smart clipboard detection (files, screenshots, text), received text inbox with one-click copy,
-/// and Mica backdrop with graceful Windows 10 degradation (D4).
+/// Nearlane WinUI 3 main window (self-contained Windows 10/11 desktop app).
+/// Automatically launches bundled `nearlaned.exe`, supports 4-category sending
+/// (Files / Folder / Text / Clipboard), drag-and-drop, staged selection queue,
+/// incoming 6-digit SAS Guest approval, received text/clipboard inbox, and manual GitHub update checks.
 /// </summary>
 public sealed partial class MainWindow : Window
 {
+    private const string CurrentVersion = "0.1.0";
+    private const string ReleasesUrl = "https://github.com/amemiya02/nearlane/releases/latest";
+
     private enum StagedItemKind { File, Folder, Text }
 
     private sealed record StagedSendItem(
@@ -35,17 +44,180 @@ public sealed partial class MainWindow : Window
 
     private sealed record PeerInfo(string Name, string Address, string? SpkiHex, bool IsFleet);
 
+    private sealed record GuestOfferInfo(
+        string OfferId,
+        string PeerName,
+        string SasCode,
+        long TotalEntries,
+        long TotalBytes,
+        List<string> FileNames);
+
+    private sealed record ReceivedTextInfo(
+        string TransferIdHex,
+        string PeerName,
+        string Kind,
+        string Text);
+
     private readonly List<StagedSendItem> _staged = [];
     private readonly List<PeerInfo> _peers = [];
+    private readonly DispatcherQueueTimer _pollTimer;
+    private Process? _managedDaemon;
+    private string _primaryLanAddress = "";
+    private bool _suppressVisibilityEvent;
+    private bool _refreshInFlight;
 
     public MainWindow()
     {
         InitializeComponent();
+
+        AppWindow.Resize(new SizeInt32(980, 720));
+        var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "Nearlane.ico");
+        if (File.Exists(iconPath))
+        {
+            AppWindow.SetIcon(iconPath);
+        }
         if (MicaController.IsSupported())
         {
             SystemBackdrop = new MicaBackdrop();
         }
-        RefreshAll();
+
+        NavView.ItemInvoked += OnNavItemInvoked;
+        Closed += OnWindowClosed;
+
+        _pollTimer = DispatcherQueue.CreateTimer();
+        _pollTimer.Interval = TimeSpan.FromSeconds(2.5);
+        _pollTimer.Tick += async (_, _) => await RefreshAllAsync();
+
+        _ = InitializeLifecycleAsync();
+    }
+
+    private async Task InitializeLifecycleAsync()
+    {
+        await EnsureDaemonRunningAsync();
+        await RefreshAllAsync();
+        _pollTimer.Start();
+    }
+
+    private void OnWindowClosed(object sender, WindowEventArgs args)
+    {
+        _pollTimer.Stop();
+        try
+        {
+            if (_managedDaemon is not null && !_managedDaemon.HasExited)
+            {
+                _managedDaemon.Kill(entireProcessTree: true);
+            }
+        }
+        catch
+        {
+            // Ignore shutdown races
+        }
+    }
+
+    private async Task EnsureDaemonRunningAsync()
+    {
+        var alreadyOnline = await Task.Run(() =>
+        {
+            var raw = NearlaneIpcNative.CallJson("""{"method":"Status"}""");
+            return raw.Contains("\"kind\":\"Status\"");
+        });
+        if (alreadyOnline) return;
+
+        var daemonPath = LocateDaemonExe();
+        if (daemonPath is null)
+        {
+            StatusText.Text = "Could not find nearlaned.exe beside Nearlane.exe.";
+            ShowBanner("未找到内置 nearlaned.exe，请保留完整解压目录。", InfoBarSeverity.Error);
+            return;
+        }
+
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = daemonPath,
+                Arguments = $"--device-name \"{Environment.MachineName}\"",
+                WorkingDirectory = Path.GetDirectoryName(daemonPath) ?? AppContext.BaseDirectory,
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = false,
+                RedirectStandardError = false
+            };
+            _managedDaemon = Process.Start(psi);
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = $"Failed to launch nearlaned.exe: {ex.Message}";
+            ShowBanner($"启动本地引擎失败：{ex.Message}", InfoBarSeverity.Error);
+            return;
+        }
+
+        for (var i = 0; i < 25; i++)
+        {
+            await Task.Delay(180);
+            var ok = await Task.Run(() =>
+            {
+                var raw = NearlaneIpcNative.CallJson("""{"method":"Status"}""");
+                return raw.Contains("\"kind\":\"Status\"");
+            });
+            if (ok) return;
+        }
+    }
+
+    private static string? LocateDaemonExe()
+    {
+        string[] candidates =
+        [
+            Path.Combine(AppContext.BaseDirectory, "nearlaned.exe"),
+            Path.Combine(Directory.GetCurrentDirectory(), "nearlaned.exe")
+        ];
+        foreach (var c in candidates)
+        {
+            if (File.Exists(c)) return c;
+        }
+        return null;
+    }
+
+    private static string DetectLanIpv4()
+    {
+        try
+        {
+            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                if (ni.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel) continue;
+                foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                {
+                    if (ua.Address.AddressFamily == AddressFamily.InterNetwork)
+                    {
+                        var ip = ua.Address.ToString();
+                        if (!ip.StartsWith("127.") && !ip.StartsWith("169.254."))
+                        {
+                            return ip;
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Ignore interface enumeration errors
+        }
+        return "127.0.0.1";
+    }
+
+    private static Brush? TryThemeBrush(string key)
+    {
+        return Application.Current.Resources.TryGetValue(key, out var v) ? v as Brush : null;
+    }
+
+    private static string FormatBytes(long bytes)
+    {
+        double d = bytes;
+        if (d >= 1024 * 1024 * 1024) return $"{d / (1024 * 1024 * 1024):F2} GiB";
+        if (d >= 1024 * 1024) return $"{d / (1024 * 1024):F2} MiB";
+        if (d >= 1024) return $"{d / 1024:F1} KiB";
+        return $"{bytes} B";
     }
 
     private void ShowBanner(string message, InfoBarSeverity severity = InfoBarSeverity.Informational)
@@ -74,40 +246,168 @@ public sealed partial class MainWindow : Window
         return Encoding.UTF8.GetString(ms.ToArray());
     }
 
-    private void RefreshAll()
+    private async Task RefreshAllAsync()
     {
-        var statusRaw = NearlaneIpcNative.CallJson("""{"method":"Status"}""");
-        OutputBox.Text = statusRaw;
+        if (_refreshInFlight) return;
+        _refreshInFlight = true;
+        try
+        {
+            var (statusRaw, peersRaw, offersRaw, textsRaw) = await Task.Run(() =>
+            {
+                var s = NearlaneIpcNative.CallJson("""{"method":"Status"}""");
+                var p = NearlaneIpcNative.CallJson("""{"method":"ListPeers"}""");
+                var g = NearlaneIpcNative.CallJson("""{"method":"GuestList"}""");
+                var t = NearlaneIpcNative.CallJson("""{"method":"RecentTexts"}""");
+                return (s, p, g, t);
+            });
+
+            ApplyStatus(statusRaw);
+            ApplyGuestOffers(offersRaw);
+            ApplyReceivedTexts(textsRaw);
+            ApplyPeers(peersRaw);
+        }
+        finally
+        {
+            _refreshInFlight = false;
+        }
+    }
+
+    private void ApplyStatus(string statusRaw)
+    {
         try
         {
             using var doc = JsonDocument.Parse(statusRaw);
             if (doc.RootElement.TryGetProperty("kind", out var kind) && kind.GetString() == "Status" &&
                 doc.RootElement.TryGetProperty("data", out var data))
             {
-                var name = data.TryGetProperty("device_name", out var dn) ? dn.GetString() : "Nearlane";
+                var name = data.TryGetProperty("device_name", out var dn) ? dn.GetString() ?? "Nearlane" : "Nearlane";
                 var port = data.TryGetProperty("listen_port", out var lp) ? lp.GetInt32() : 53318;
                 var fleet = data.TryGetProperty("fleet_count", out var fc) ? fc.GetInt32() : 0;
-                StatusText.Text = $"{name} · UDP {port} · QUIC mTLS 1.3 · Fleet {fleet}";
-            }
-            else
-            {
-                StatusText.Text = "nearlaned offline (Named Pipe IPC)";
+                var vis = data.TryGetProperty("visibility", out var v) ? v.GetString() ?? "Everyone" : "Everyone";
+                var devId = data.TryGetProperty("device_id", out var id) ? id.GetString() ?? "" : "";
+                var shortId = devId.Length >= 8 ? devId[..8] : devId;
+
+                HeaderTitle.Text = name;
+                StatusText.Text = $"UDP {port} · QUIC mTLS 1.3 · Fleet {fleet} · ID {shortId}";
+                _primaryLanAddress = $"{DetectLanIpv4()}:{port}";
+                LanAddrText.Text = $"{_primaryLanAddress} · Save to Downloads\\Nearlane";
+
+                _suppressVisibilityEvent = true;
+                VisibilityCombo.SelectedIndex = vis switch
+                {
+                    "FleetOnly" => 1,
+                    "Stealth" => 2,
+                    _ => 0
+                };
+                _suppressVisibilityEvent = false;
+                return;
             }
         }
         catch
         {
-            StatusText.Text = "Connected to nearlaned (Named Pipe IPC)";
+            // Fall through to offline banner
         }
 
-        RefreshPeers();
-        RefreshReceivedTexts();
+        StatusText.Text = "nearlaned offline — click Restart Engine to start local daemon";
+        LanAddrText.Text = "";
     }
 
-    private void RefreshPeers()
+    private void ApplyGuestOffers(string raw)
+    {
+        GuestOffersList.Children.Clear();
+        var offers = new List<GuestOfferInfo>();
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            if (doc.RootElement.TryGetProperty("data", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var el in arr.EnumerateArray())
+                {
+                    var names = new List<string>();
+                    if (el.TryGetProperty("top_level_names", out var nArr) && nArr.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var n in nArr.EnumerateArray())
+                        {
+                            var s = n.GetString();
+                            if (!string.IsNullOrEmpty(s)) names.Add(s);
+                        }
+                    }
+                    offers.Add(new GuestOfferInfo(
+                        el.TryGetProperty("offer_id", out var oid) ? oid.GetString() ?? "" : "",
+                        el.TryGetProperty("peer_name", out var pn) ? pn.GetString() ?? "Guest" : "Guest",
+                        el.TryGetProperty("sas_code", out var sas) ? sas.GetString() ?? "------" : "------",
+                        el.TryGetProperty("total_entries", out var te) ? te.GetInt64() : 0,
+                        el.TryGetProperty("total_bytes", out var tb) ? tb.GetInt64() : 0,
+                        names));
+                }
+            }
+        }
+        catch
+        {
+            // Ignore transient parse errors
+        }
+
+        GuestOffersPanel.Visibility = offers.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var offer in offers)
+        {
+            var stack = new StackPanel { Spacing = 8, Padding = new Thickness(12) };
+            stack.Children.Add(new TextBlock
+            {
+                Text = $"{offer.PeerName}  ·  SAS {offer.SasCode}",
+                FontWeight = FontWeights.SemiBold
+            });
+            stack.Children.Add(new TextBlock
+            {
+                Text = $"{offer.TotalEntries} item(s) ({FormatBytes(offer.TotalBytes)}): {string.Join(", ", offer.FileNames)}",
+                TextWrapping = TextWrapping.Wrap,
+                Opacity = 0.8
+            });
+            var btns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            var acceptBtn = new Button { Content = "Accept / 接受" };
+            acceptBtn.Click += async (_, _) =>
+            {
+                var req = WriteJsonRequest("GuestRespond", w =>
+                {
+                    w.WriteString("offer_id", offer.OfferId);
+                    w.WriteBoolean("accept", true);
+                    w.WriteBoolean("block_peer", false);
+                });
+                await Task.Run(() => NearlaneIpcNative.CallJson(req));
+                ShowBanner($"Accepted transfer from {offer.PeerName} (saved to Downloads\\Nearlane).", InfoBarSeverity.Success);
+                await RefreshAllAsync();
+            };
+            var declineBtn = new Button { Content = "Decline / 拒绝" };
+            declineBtn.Click += async (_, _) =>
+            {
+                var req = WriteJsonRequest("GuestRespond", w =>
+                {
+                    w.WriteString("offer_id", offer.OfferId);
+                    w.WriteBoolean("accept", false);
+                    w.WriteBoolean("block_peer", false);
+                });
+                await Task.Run(() => NearlaneIpcNative.CallJson(req));
+                ShowBanner($"Declined transfer from {offer.PeerName}.");
+                await RefreshAllAsync();
+            };
+            btns.Children.Add(acceptBtn);
+            btns.Children.Add(declineBtn);
+            stack.Children.Add(btns);
+
+            GuestOffersList.Children.Add(new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                BorderThickness = new Thickness(1.5),
+                BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(180, 217, 59, 24)),
+                Background = TryThemeBrush("CardBackgroundFillColorDefaultBrush"),
+                Child = stack
+            });
+        }
+    }
+
+    private void ApplyPeers(string raw)
     {
         _peers.Clear();
         PeersList.Children.Clear();
-        var raw = NearlaneIpcNative.CallJson("""{"method":"ListPeers"}""");
         try
         {
             using var doc = JsonDocument.Parse(raw);
@@ -127,8 +427,12 @@ public sealed partial class MainWindow : Window
                     {
                         foreach (var a in addrs.EnumerateArray())
                         {
-                            addr = a.GetString();
-                            if (!string.IsNullOrEmpty(addr)) break;
+                            var cand = a.GetString();
+                            if (!string.IsNullOrEmpty(cand) && !cand.StartsWith("[fe80:", StringComparison.OrdinalIgnoreCase))
+                            {
+                                addr = cand;
+                                break;
+                            }
                         }
                     }
                     if (!string.IsNullOrEmpty(addr))
@@ -143,11 +447,12 @@ public sealed partial class MainWindow : Window
             // Ignore malformed peer snapshots while daemon starts
         }
 
+        PeersCountText.Text = $"{_peers.Count} online";
         if (_peers.Count == 0)
         {
             PeersList.Children.Add(new TextBlock
             {
-                Text = "No nearby Nearlane devices discovered yet. Ensure both devices are on the same LAN, or enter IP:Port above.",
+                Text = "No nearby Nearlane devices discovered yet. Ensure both devices are on the same LAN (allow UDP 53318 / mDNS in Windows Firewall), or enter IP:Port above.",
                 TextWrapping = TextWrapping.Wrap,
                 Opacity = 0.72
             });
@@ -162,16 +467,16 @@ public sealed partial class MainWindow : Window
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             var info = new StackPanel { Spacing = 2 };
-            info.Children.Add(new TextBlock { Text = $"{peer.Name} ({(peer.IsFleet ? "My Fleet" : "Guest")})", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
-            info.Children.Add(new TextBlock { Text = peer.Address, Opacity = 0.72 });
+            info.Children.Add(new TextBlock { Text = $"{peer.Name} ({(peer.IsFleet ? "My Fleet" : "Guest")})", FontWeight = FontWeights.SemiBold });
+            info.Children.Add(new TextBlock { Text = peer.Address, FontFamily = new FontFamily("Consolas"), FontSize = 12, Opacity = 0.72 });
             grid.Children.Add(info);
 
-            var selectBtn = new Button { Content = "Select" };
+            var selectBtn = new Button { Content = "Select / 选为目标" };
             selectBtn.Click += (_, _) => TargetAddrBox.Text = peer.Address;
             Grid.SetColumn(selectBtn, 1);
             grid.Children.Add(selectBtn);
 
-            var sendBtn = new Button { Content = _staged.Count > 0 ? $"Send ({_staged.Count})" : "Send" };
+            var sendBtn = new Button { Content = _staged.Count > 0 ? $"Send ({_staged.Count})" : "Send / 发送" };
             sendBtn.Click += async (_, _) =>
             {
                 TargetAddrBox.Text = peer.Address;
@@ -184,18 +489,17 @@ public sealed partial class MainWindow : Window
             {
                 CornerRadius = new CornerRadius(10),
                 BorderThickness = new Thickness(1),
-                BorderBrush = (Brush)Application.Current.Resources["CardStrokeColorDefaultBrush"],
-                Background = (Brush)Application.Current.Resources["CardBackgroundFillColorDefaultBrush"],
+                BorderBrush = TryThemeBrush("CardStrokeColorDefaultBrush"),
+                Background = TryThemeBrush("CardBackgroundFillColorDefaultBrush"),
                 Child = grid
             });
         }
     }
 
-    private void RefreshReceivedTexts()
+    private void ApplyReceivedTexts(string raw)
     {
         ReceivedTextsList.Children.Clear();
-        var raw = NearlaneIpcNative.CallJson("""{"method":"RecentTexts"}""");
-        var count = 0;
+        var items = new List<ReceivedTextInfo>();
         try
         {
             using var doc = JsonDocument.Parse(raw);
@@ -203,62 +507,11 @@ public sealed partial class MainWindow : Window
             {
                 foreach (var el in arr.EnumerateArray())
                 {
-                    var tid = el.TryGetProperty("transfer_id_hex", out var idEl) ? idEl.GetString() ?? "" : "";
-                    var peer = el.TryGetProperty("peer_name", out var pEl) ? pEl.GetString() ?? "Peer" : "Peer";
-                    var kind = el.TryGetProperty("kind", out var kEl) ? kEl.GetString() ?? "text" : "text";
-                    var text = el.TryGetProperty("text", out var tEl) ? tEl.GetString() ?? "" : "";
-
-                    var cardStack = new StackPanel { Spacing = 8, Padding = new Thickness(12) };
-                    var top = new Grid { ColumnSpacing = 8 };
-                    top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                    top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                    top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-                    top.Children.Add(new TextBlock
-                    {
-                        Text = $"{peer} · [{(kind == "clipboard" ? "Clipboard" : "Text")}]",
-                        FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                        VerticalAlignment = VerticalAlignment.Center
-                    });
-
-                    var copyBtn = new Button { Content = "Copy" };
-                    copyBtn.Click += (_, _) =>
-                    {
-                        var pkg = new DataPackage();
-                        pkg.SetText(text);
-                        Clipboard.SetContent(pkg);
-                        ShowBanner("Copied received text to clipboard.", InfoBarSeverity.Success);
-                    };
-                    Grid.SetColumn(copyBtn, 1);
-                    top.Children.Add(copyBtn);
-
-                    var dismissBtn = new Button { Content = "Dismiss" };
-                    dismissBtn.Click += (_, _) =>
-                    {
-                        var req = WriteJsonRequest("DismissText", w => w.WriteString("transfer_id_hex", tid));
-                        _ = NearlaneIpcNative.CallJson(req);
-                        RefreshReceivedTexts();
-                    };
-                    Grid.SetColumn(dismissBtn, 2);
-                    top.Children.Add(dismissBtn);
-
-                    cardStack.Children.Add(top);
-                    cardStack.Children.Add(new TextBlock
-                    {
-                        Text = text,
-                        TextWrapping = TextWrapping.Wrap,
-                        IsTextSelectionEnabled = true
-                    });
-
-                    ReceivedTextsList.Children.Add(new Border
-                    {
-                        CornerRadius = new CornerRadius(10),
-                        BorderThickness = new Thickness(1),
-                        BorderBrush = (Brush)Application.Current.Resources["CardStrokeColorDefaultBrush"],
-                        Background = (Brush)Application.Current.Resources["CardBackgroundFillColorDefaultBrush"],
-                        Child = cardStack
-                    });
-                    count++;
+                    items.Add(new ReceivedTextInfo(
+                        el.TryGetProperty("transfer_id_hex", out var idEl) ? idEl.GetString() ?? "" : "",
+                        el.TryGetProperty("peer_name", out var pEl) ? pEl.GetString() ?? "Peer" : "Peer",
+                        el.TryGetProperty("kind", out var kEl) ? kEl.GetString() ?? "text" : "text",
+                        el.TryGetProperty("text", out var tEl) ? tEl.GetString() ?? "" : ""));
                 }
             }
         }
@@ -267,14 +520,68 @@ public sealed partial class MainWindow : Window
             // Ignore transient parse errors
         }
 
-        ReceivedTextsPanel.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        ReceivedTextsPanel.Visibility = items.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var item in items)
+        {
+            var cardStack = new StackPanel { Spacing = 8, Padding = new Thickness(12) };
+            var top = new Grid { ColumnSpacing = 8 };
+            top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            top.Children.Add(new TextBlock
+            {
+                Text = $"{item.PeerName} · [{(item.Kind == "clipboard" ? "Clipboard / 剪贴板" : "Text / 文本")}]",
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+
+            var copyBtn = new Button { Content = "Copy / 复制" };
+            copyBtn.Click += (_, _) =>
+            {
+                var pkg = new DataPackage();
+                pkg.SetText(item.Text);
+                Clipboard.SetContent(pkg);
+                ShowBanner("Copied received text to clipboard.", InfoBarSeverity.Success);
+            };
+            Grid.SetColumn(copyBtn, 1);
+            top.Children.Add(copyBtn);
+
+            var dismissBtn = new Button { Content = "Dismiss / 关闭" };
+            dismissBtn.Click += async (_, _) =>
+            {
+                var req = WriteJsonRequest("DismissText", w => w.WriteString("transfer_id_hex", item.TransferIdHex));
+                await Task.Run(() => NearlaneIpcNative.CallJson(req));
+                await RefreshAllAsync();
+            };
+            Grid.SetColumn(dismissBtn, 2);
+            top.Children.Add(dismissBtn);
+
+            cardStack.Children.Add(top);
+            cardStack.Children.Add(new TextBlock
+            {
+                Text = item.Text,
+                FontFamily = new FontFamily("Consolas"),
+                TextWrapping = TextWrapping.Wrap,
+                IsTextSelectionEnabled = true
+            });
+
+            ReceivedTextsList.Children.Add(new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                BorderThickness = new Thickness(1),
+                BorderBrush = TryThemeBrush("CardStrokeColorDefaultBrush"),
+                Background = TryThemeBrush("CardBackgroundFillColorDefaultBrush"),
+                Child = cardStack
+            });
+        }
     }
 
     private void RebuildStagedUi()
     {
         StagedList.Children.Clear();
         StagedPanel.Visibility = _staged.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        StagedHeader.Text = $"Selection ({_staged.Count})";
+        StagedHeader.Text = $"Selection / 待发送队列 ({_staged.Count})";
 
         foreach (var item in _staged)
         {
@@ -298,7 +605,6 @@ public sealed partial class MainWindow : Window
                 }
                 _staged.RemoveAll(x => x.Id == item.Id);
                 RebuildStagedUi();
-                RefreshPeers();
             };
             Grid.SetColumn(rmBtn, 1);
             row.Children.Add(rmBtn);
@@ -307,11 +613,74 @@ public sealed partial class MainWindow : Window
             {
                 CornerRadius = new CornerRadius(8),
                 BorderThickness = new Thickness(1),
-                BorderBrush = (Brush)Application.Current.Resources["CardStrokeColorDefaultBrush"],
+                BorderBrush = TryThemeBrush("CardStrokeColorDefaultBrush"),
                 Child = row
             });
         }
-        RefreshPeers();
+        _ = RefreshAllAsync();
+    }
+
+    private void OnDragOver(object sender, DragEventArgs e)
+    {
+        if (e.DataView.Contains(StandardDataFormats.StorageItems))
+        {
+            e.AcceptedOperation = DataPackageOperation.Copy;
+        }
+    }
+
+    private async void OnDrop(object sender, DragEventArgs e)
+    {
+        if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;
+        var items = await e.DataView.GetStorageItemsAsync();
+        var added = 0;
+        foreach (var item in items)
+        {
+            var isFolder = item is StorageFolder;
+            _staged.Add(new StagedSendItem(
+                Guid.NewGuid().ToString(),
+                item.Name,
+                isFolder ? "Folder" : "File",
+                isFolder ? StagedItemKind.Folder : StagedItemKind.File,
+                item.Path));
+            added++;
+        }
+        if (added > 0)
+        {
+            RebuildStagedUi();
+            ShowBanner($"Added {added} dropped item(s) to send queue.");
+        }
+    }
+
+    private async void OnNavItemInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args)
+    {
+        var tag = (args.InvokedItemContainer as NavigationViewItem)?.Tag?.ToString();
+        switch (tag)
+        {
+            case "folder":
+                OpenReceiveFolder();
+                break;
+            case "pair":
+                OnOpenPairingClick(this, new RoutedEventArgs());
+                break;
+            case "diag":
+                OnExportDiagClick(this, new RoutedEventArgs());
+                break;
+            case "updates":
+                await CheckUpdatesManualAsync();
+                break;
+        }
+    }
+
+    private async void OnVisibilityChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressVisibilityEvent) return;
+        if (VisibilityCombo.SelectedItem is ComboBoxItem item && item.Tag is string mode)
+        {
+            var req = WriteJsonRequest("SetVisibility", w => w.WriteString("mode", mode));
+            await Task.Run(() => NearlaneIpcNative.CallJson(req));
+            ShowBanner($"Visibility updated: {mode}");
+            await RefreshAllAsync();
+        }
     }
 
     private async void OnPickFilesClick(object sender, RoutedEventArgs e)
@@ -358,8 +727,8 @@ public sealed partial class MainWindow : Window
         {
             Title = "Send Text / 发送文本",
             Content = editor,
-            PrimaryButtonText = "Add to Queue",
-            CloseButtonText = "Cancel",
+            PrimaryButtonText = "Add to Queue / 加入队列",
+            CloseButtonText = "Cancel / 取消",
             XamlRoot = Content.XamlRoot
         };
 
@@ -412,9 +781,9 @@ public sealed partial class MainWindow : Window
                 using var stream = await bmpRef.OpenReadAsync();
                 var decoder = await BitmapDecoder.CreateAsync(stream);
                 using var softBmp = await decoder.GetSoftwareBitmapAsync();
-                var tmpPath = Path.Combine(Path.GetTempPath(), $"nearlane-clipboard-{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}.png");
+                var fileName = $"nearlane-clipboard-{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}.png";
                 var folder = await StorageFolder.GetFolderFromPathAsync(Path.GetTempPath());
-                var file = await folder.CreateFileAsync(Path.GetFileName(tmpPath), CreationCollisionOption.ReplaceExisting);
+                var file = await folder.CreateFileAsync(fileName, CreationCollisionOption.ReplaceExisting);
                 using (var outStream = await file.OpenAsync(FileAccessMode.ReadWrite))
                 {
                     var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, outStream);
@@ -541,7 +910,7 @@ public sealed partial class MainWindow : Window
             _staged.RemoveAll(s => sentIds.Contains(s.Id));
             RebuildStagedUi();
             ShowBanner($"Sent {snapshot.Count} item(s) to {targetAddr}.", InfoBarSeverity.Success);
-            RefreshAll();
+            await RefreshAllAsync();
         }
         else
         {
@@ -549,26 +918,114 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnRefreshClick(object sender, RoutedEventArgs e) => RefreshAll();
-
-    private async void OnCheckUpdatesClick(object sender, RoutedEventArgs e)
+    private void OnCopyAddrClick(object sender, RoutedEventArgs e)
     {
-        await Launcher.LaunchUriAsync(new Uri("https://github.com/amemiya02/nearlane/releases/latest"));
+        if (string.IsNullOrEmpty(_primaryLanAddress)) return;
+        var pkg = new DataPackage();
+        pkg.SetText(_primaryLanAddress);
+        Clipboard.SetContent(pkg);
+        ShowBanner($"Copied local address: {_primaryLanAddress}", InfoBarSeverity.Success);
     }
 
-    private void OnOpenPairingClick(object sender, RoutedEventArgs e)
+    private void OnOpenRecvClick(object sender, RoutedEventArgs e) => OpenReceiveFolder();
+
+    private static void OpenReceiveFolder()
     {
-        OutputBox.Text = NearlaneIpcNative.CallJson("""{"method":"PairOpen"}""");
+        var recvDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            "Downloads",
+            "Nearlane");
+        Directory.CreateDirectory(recvDir);
+        Process.Start(new ProcessStartInfo
+        {
+            FileName = "explorer.exe",
+            Arguments = $"\"{recvDir}\"",
+            UseShellExecute = true
+        });
     }
 
-    private void OnExportDiagClick(object sender, RoutedEventArgs e)
+    private async void OnRefreshClick(object sender, RoutedEventArgs e) => await RefreshAllAsync();
+
+    private async void OnRestartDaemonClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (_managedDaemon is not null && !_managedDaemon.HasExited)
+            {
+                _managedDaemon.Kill(entireProcessTree: true);
+            }
+        }
+        catch { }
+        _managedDaemon = null;
+        ShowBanner("Restarting local nearlaned engine...");
+        await EnsureDaemonRunningAsync();
+        await RefreshAllAsync();
+    }
+
+    private async void OnCheckUpdatesClick(object sender, RoutedEventArgs e) => await CheckUpdatesManualAsync();
+
+    private async Task CheckUpdatesManualAsync()
+    {
+        ShowBanner("Checking GitHub Releases...");
+        try
+        {
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+            http.DefaultRequestHeaders.UserAgent.ParseAdd($"Nearlane-Windows/{CurrentVersion}");
+            http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+            var body = await http.GetStringAsync("https://api.github.com/repos/amemiya02/nearlane/releases/latest");
+            using var doc = JsonDocument.Parse(body);
+            var tag = doc.RootElement.TryGetProperty("tag_name", out var t) ? (t.GetString() ?? "").TrimStart('v') : CurrentVersion;
+            var htmlUrl = doc.RootElement.TryGetProperty("html_url", out var h) ? h.GetString() ?? ReleasesUrl : ReleasesUrl;
+            var newer = CompareSemver(tag, CurrentVersion) > 0;
+            if (newer)
+            {
+                ShowBanner($"New version v{tag} available (current v{CurrentVersion}). Opening GitHub Releases...", InfoBarSeverity.Success);
+                await Launcher.LaunchUriAsync(new Uri(htmlUrl));
+            }
+            else
+            {
+                ShowBanner($"You're up to date (v{CurrentVersion}).", InfoBarSeverity.Success);
+            }
+        }
+        catch (Exception ex)
+        {
+            ShowBanner($"Update check failed: {ex.Message}", InfoBarSeverity.Warning);
+        }
+    }
+
+    private static int CompareSemver(string a, string b)
+    {
+        static int[] Parse(string s) => s.TrimStart('v').Split('.')
+            .Select(p => int.TryParse(new string(p.TakeWhile(char.IsDigit).ToArray()), out var n) ? n : 0)
+            .ToArray();
+        var pa = Parse(a);
+        var pb = Parse(b);
+        var len = Math.Max(pa.Length, pb.Length);
+        for (var i = 0; i < len; i++)
+        {
+            var va = i < pa.Length ? pa[i] : 0;
+            var vb = i < pb.Length ? pb[i] : 0;
+            if (va != vb) return va.CompareTo(vb);
+        }
+        return 0;
+    }
+
+    private async void OnOpenPairingClick(object sender, RoutedEventArgs e)
+    {
+        var resp = await Task.Run(() => NearlaneIpcNative.CallJson("""{"method":"PairOpen"}"""));
+        OutputBox.Text = resp;
+        ShowBanner("Pairing window opened (120s).");
+    }
+
+    private async void OnExportDiagClick(object sender, RoutedEventArgs e)
     {
         var outPath = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             "Downloads",
             "nearlane-diag.json");
         var req = WriteJsonRequest("DiagExport", w => w.WriteString("output_path", outPath));
-        OutputBox.Text = NearlaneIpcNative.CallJson(req);
+        var resp = await Task.Run(() => NearlaneIpcNative.CallJson(req));
+        OutputBox.Text = resp;
         ShowBanner($"Diagnostics exported to {outPath}", InfoBarSeverity.Success);
     }
 }
