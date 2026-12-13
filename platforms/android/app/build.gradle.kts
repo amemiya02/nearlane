@@ -30,6 +30,13 @@ android {
         // §10.6: Per-app language support on Android 13+ for en & zh-Hans
         localeFilters += listOf("en", "zh-rCN")
     }
+
+    packaging {
+        jniLibs {
+            // Ensures clean installation across Android 11–16 devices including 16 KB page-size kernels
+            useLegacyPackaging = true
+        }
+    }
 }
 
 kotlin {

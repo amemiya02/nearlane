@@ -151,16 +151,61 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.14'
-      - name: Build Android APK
+      - name: Build Android Release APK
         working-directory: platforms/android
-        run: gradle assembleDebug assembleRelease
-      - name: Upload Android APK to release
+        run: gradle assembleRelease
+      - name: Align, sign (APK Signature Scheme v1/v2/v3), verify, and upload Android APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
           VER="${{ needs.resolve-version.outputs.version }}"
           TAG="${{ needs.resolve-version.outputs.tag }}"
-          APK_SRC=$(ls platforms/android/app/build/outputs/apk/release/*.apk 2>/dev/null | head -n 1)
-          if [ -z "$APK_SRC" ]; then
-            APK_SRC=$(ls platforms/android/app/build/outputs/apk/debug/*.apk | head -n 1)
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
+          BUILD_TOOLS=$(ls -d "$SDK_ROOT/build-tools"/* | sort -V | tail -n 1)
+          ZIPALIGN="$BUILD_TOOLS/zipalign"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+
+          RAW_APK=$(ls platforms/android/app/build/outputs/apk/release/*.apk | head -n 1)
+          ALIGNED_APK="/tmp/nearlane-aligned.apk"
+          SIGNED_APK="Nearlane-${VER}-android.apk"
+
+          "$ZIPALIGN" -P 16 -f 4 "$RAW_APK" "$ALIGNED_APK" 2>/dev/null || "$ZIPALIGN" -p -f 4 "$RAW_APK" "$ALIGNED_APK"
+
+          KEYSTORE="/tmp/nearlane-release.jks"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+            KS_PASS="$ANDROID_KEYSTORE_PASSWORD"
+            KEY_ALIAS="${ANDROID_KEY_ALIAS:-nearlane}"
+            KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
+          else
+            KS_PASS="nearlane-release-signing"
+            KEY_ALIAS="nearlane"
+            KEY_PASS="$KS_PASS"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE" \
+              -storetype PKCS12 \
+              -storepass "$KS_PASS" \
+              -keypass "$KEY_PASS" \
+              -alias "$KEY_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Nearlane, OU=Release, O=amemiya02, C=US"
           fi
-          cp "$APK_SRC" "Nearlane-${VER}-android.apk"
-          gh release upload "$TAG" "Nearlane-${VER}-android.apk" --clobber
+
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:$KS_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+
+          "$APKSIGNER" verify --verbose --print-certs "$SIGNED_APK"
+          rm -f "$KEYSTORE" "$ALIGNED_APK"
+          gh release upload "$TAG" "$SIGNED_APK" --clobber
