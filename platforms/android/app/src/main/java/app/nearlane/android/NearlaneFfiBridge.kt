@@ -578,7 +578,7 @@ object NearlaneRuntime {
             }
             if (changed) {
                 runCatching {
-                    manifestFile.writeText(exported.takeLast(500).joinToString("\n"))
+                    manifestFile.writeText(exported.toList().takeLast(500).joinToString("\n"))
                 }
             }
         }
