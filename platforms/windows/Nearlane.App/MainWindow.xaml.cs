@@ -879,10 +879,9 @@ public sealed partial class MainWindow : Window
                     UpdatePollCadence(fast: true);
                     var req = WriteJsonRequest("PairRequest", w => w.WriteString("target_addr", peer.Address));
                     var resp = await Task.Run(() => NearlaneIpcNative.CallJson(req));
-                    var err = TryExtractError(resp);
-                    if (err is not null)
+                    if (resp.Contains("\"kind\":\"Error\"", StringComparison.Ordinal))
                     {
-                        ShowBanner($"Pairing failed: {err}", InfoBarSeverity.Error);
+                        ShowBanner($"Pairing failed: {ExtractIpcErrorMessage(resp)}", InfoBarSeverity.Error);
                     }
                     else
                     {
