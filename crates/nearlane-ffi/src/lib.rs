@@ -418,6 +418,64 @@ pub unsafe extern "C" fn nearlane_mobile_pair_open(handle: *const MobileNodeHand
         .unwrap_or(std::ptr::null_mut())
 }
 
+/// Request interactive 6-digit SAS pairing directly to a nearby peer `ip:port` to mark it as My Fleet.
+/// Free result with `nearlane_mobile_free_string`.
+///
+/// # Safety
+/// All non-null pointers must be valid UTF-8 C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nearlane_mobile_pair_request(
+    handle: *const MobileNodeHandle,
+    target_addr: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() || target_addr.is_null() {
+        return to_cstring(r#"{"ok":false,"error":"invalid arguments"}"#.to_string());
+    }
+    let node = unsafe { &*handle };
+    let Ok(addr_s) = unsafe { CStr::from_ptr(target_addr) }.to_str() else {
+        return to_cstring(r#"{"ok":false,"error":"invalid utf8"}"#.to_string());
+    };
+    let Ok(addr) = addr_s.trim().parse::<SocketAddr>() else {
+        return to_cstring(r#"{"ok":false,"error":"invalid address"}"#.to_string());
+    };
+    match node.runtime.block_on(node.engine.request_sas_pairing(addr)) {
+        Ok(member) => to_cstring(
+            serde_json::json!({
+                "ok": true,
+                "device_name": member.device_name,
+                "spki_hash": member.spki_hash.to_hex(),
+            })
+            .to_string(),
+        ),
+        Err(e) => to_cstring(serde_json::json!({"ok": false, "error": e.to_string()}).to_string()),
+    }
+}
+
+/// Revoke a paired Fleet member by its SPKI hex hash. Free result with `nearlane_mobile_free_string`.
+///
+/// # Safety
+/// All non-null pointers must be valid UTF-8 C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nearlane_mobile_fleet_revoke(
+    handle: *const MobileNodeHandle,
+    spki_hex: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() || spki_hex.is_null() {
+        return to_cstring(r#"{"ok":false,"error":"invalid arguments"}"#.to_string());
+    }
+    let node = unsafe { &*handle };
+    let Ok(hex_s) = unsafe { CStr::from_ptr(spki_hex) }.to_str() else {
+        return to_cstring(r#"{"ok":false,"error":"invalid utf8"}"#.to_string());
+    };
+    let Ok(spki) = SpkiHash::from_hex(hex_s.trim()) else {
+        return to_cstring(r#"{"ok":false,"error":"invalid spki hash"}"#.to_string());
+    };
+    match node.engine.revoke_fleet_member(spki) {
+        Ok(()) => to_cstring(r#"{"ok":true}"#.to_string()),
+        Err(e) => to_cstring(serde_json::json!({"ok": false, "error": e.to_string()}).to_string()),
+    }
+}
+
 /// Send files from mobile node to target `ip:port` (optional `fleet_spki_hex`). Returns JSON result.
 ///
 /// # Safety
@@ -773,6 +831,65 @@ pub mod android_jni {
                     "spki_hash": m.spki_hash.to_hex(),
                 })
                 .to_string(),
+                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+            }
+        })
+        .unwrap_or_else(|_| r#"{"ok":false,"error":"panic"}"#.to_string());
+        return_jstr(&env, &out)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_nearlane_android_NearlaneFfiBridge_nativePairRequest(
+        mut env: JNIEnv,
+        _class: JClass,
+        handle: jlong,
+        target_addr: JString,
+    ) -> jstring {
+        if handle == 0 {
+            return return_jstr(&env, r#"{"ok":false,"error":"engine not running"}"#);
+        }
+        let Some(addr_s) = jstr_opt(&mut env, &target_addr) else {
+            return return_jstr(&env, r#"{"ok":false,"error":"missing address"}"#);
+        };
+        let Ok(addr) = addr_s.trim().parse::<SocketAddr>() else {
+            return return_jstr(&env, r#"{"ok":false,"error":"invalid address"}"#);
+        };
+        let out = std::panic::catch_unwind(|| {
+            let node = unsafe { &*(handle as *const MobileNodeHandle) };
+            match node.runtime.block_on(node.engine.request_sas_pairing(addr)) {
+                Ok(m) => serde_json::json!({
+                    "ok": true,
+                    "device_name": m.device_name,
+                    "spki_hash": m.spki_hash.to_hex(),
+                })
+                .to_string(),
+                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+            }
+        })
+        .unwrap_or_else(|_| r#"{"ok":false,"error":"panic"}"#.to_string());
+        return_jstr(&env, &out)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_nearlane_android_NearlaneFfiBridge_nativeFleetRevoke(
+        mut env: JNIEnv,
+        _class: JClass,
+        handle: jlong,
+        spki_hex: JString,
+    ) -> jstring {
+        if handle == 0 {
+            return return_jstr(&env, r#"{"ok":false,"error":"engine not running"}"#);
+        }
+        let Some(hex_s) = jstr_opt(&mut env, &spki_hex) else {
+            return return_jstr(&env, r#"{"ok":false,"error":"missing spki"}"#);
+        };
+        let Ok(spki) = SpkiHash::from_hex(hex_s.trim()) else {
+            return return_jstr(&env, r#"{"ok":false,"error":"invalid spki"}"#);
+        };
+        let out = std::panic::catch_unwind(|| {
+            let node = unsafe { &*(handle as *const MobileNodeHandle) };
+            match node.engine.revoke_fleet_member(spki) {
+                Ok(()) => r#"{"ok":true}"#.to_string(),
                 Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
             }
         })

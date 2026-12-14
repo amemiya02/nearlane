@@ -384,11 +384,8 @@ impl FleetRoster {
             issuer_spki_hash: issuer,
             signature: update.signature.clone(),
         };
-        if allow_bootstrap_issuer.is_some() {
-            self.presence_keys.current = new_pk;
-            self.presence_keys.previous = None;
-        } else {
-            let prev = std::mem::replace(&mut self.presence_keys.current, new_pk);
+        let prev = std::mem::replace(&mut self.presence_keys.current, new_pk);
+        if prev.key != self.presence_keys.current.key {
             self.presence_keys.previous = Some(prev);
         }
         Ok(true)

@@ -337,6 +337,21 @@ async fn dispatch_request(engine: &NearlaneEngine, req: IpcRequest) -> IpcRespon
                 },
             }
         }
+        IpcRequest::PairRequest { target_addr } => {
+            let Ok(addr) = target_addr.trim().parse::<SocketAddr>() else {
+                return IpcResponse::Error {
+                    code: 400,
+                    message: format!("invalid socket address: {target_addr}"),
+                };
+            };
+            match engine.request_sas_pairing(addr).await {
+                Ok(member) => IpcResponse::FleetMember(member),
+                Err(e) => IpcResponse::Error {
+                    code: 500,
+                    message: e.to_string(),
+                },
+            }
+        }
         IpcRequest::FleetList => IpcResponse::FleetMembers(engine.fleet_members()),
         IpcRequest::FleetRevoke { spki_hex } => match SpkiHash::from_hex(&spki_hex) {
             Ok(spki) => match engine.revoke_fleet_member(spki) {

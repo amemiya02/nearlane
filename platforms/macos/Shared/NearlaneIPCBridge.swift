@@ -134,6 +134,7 @@ public struct PendingGuestOfferDTO: Decodable, Identifiable, Sendable {
     public let total_bytes: UInt64
     public let top_level_names: [String]
     public let has_executable: Bool
+    public let is_pairing_request: Bool?
 }
 
 public struct PairingStartedDTO: Decodable, Sendable {

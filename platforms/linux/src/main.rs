@@ -1352,25 +1352,45 @@ fn build_ui(app: &adw::Application) {
                             card.set_margin_end(10);
                             card.add_css_class("card");
 
-                            let title_lbl = gtk4::Label::new(Some(&format!(
-                                "{} · SAS {}",
-                                offer.peer_name, offer.sas_code
-                            )));
+                            let is_pairing = offer.is_pairing_request;
+                            let title_lbl = gtk4::Label::new(Some(&if is_pairing {
+                                format!(
+                                    "{} · {} · SAS {}",
+                                    tr(locale, "Pairing Request", "配对请求"),
+                                    offer.peer_name,
+                                    offer.sas_code
+                                )
+                            } else {
+                                format!("{} · SAS {}", offer.peer_name, offer.sas_code)
+                            }));
                             title_lbl.set_xalign(0.0);
                             title_lbl.add_css_class("heading");
 
-                            let files_lbl = gtk4::Label::new(Some(&format!(
-                                "{} items ({}) — {}",
-                                offer.total_entries,
-                                format_bytes(offer.total_bytes),
-                                offer.top_level_names.join(", ")
-                            )));
+                            let files_lbl = gtk4::Label::new(Some(&if is_pairing {
+                                tr(
+                                    locale,
+                                    "Confirm the 6-digit code matches to pair as My Fleet (auto-accept transfers).",
+                                    "请核对双方 6 位验证码一致，确认后互为自有设备（互传免确认）。",
+                                )
+                                .to_string()
+                            } else {
+                                format!(
+                                    "{} items ({}) — {}",
+                                    offer.total_entries,
+                                    format_bytes(offer.total_bytes),
+                                    offer.top_level_names.join(", ")
+                                )
+                            }));
                             files_lbl.set_xalign(0.0);
                             files_lbl.set_wrap(true);
                             files_lbl.add_css_class("caption");
 
                             let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                            let accept_btn = gtk4::Button::with_label(tr(locale, "Accept", "接受"));
+                            let accept_btn = gtk4::Button::with_label(if is_pairing {
+                                tr(locale, "Confirm Pair", "确认配对")
+                            } else {
+                                tr(locale, "Accept", "接受")
+                            });
                             accept_btn.add_css_class("suggested-action");
                             let decline_btn =
                                 gtk4::Button::with_label(tr(locale, "Decline", "拒绝"));
@@ -1565,7 +1585,12 @@ fn build_ui(app: &adw::Application) {
 
                                 let info_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
                                 info_box.set_hexpand(true);
-                                let name_lbl = gtk4::Label::new(Some(&name));
+                                let role_tag = if peer.is_fleet_hint {
+                                    tr(locale, "My Fleet", "自有设备")
+                                } else {
+                                    tr(locale, "Guest", "访客")
+                                };
+                                let name_lbl = gtk4::Label::new(Some(&format!("{name} ({role_tag})")));
                                 name_lbl.set_xalign(0.0);
                                 name_lbl.add_css_class("heading");
                                 let addr_lbl = gtk4::Label::new(Some(&addr));
@@ -1574,6 +1599,68 @@ fn build_ui(app: &adw::Application) {
                                 addr_lbl.add_css_class("dim-label");
                                 info_box.append(&name_lbl);
                                 info_box.append(&addr_lbl);
+
+                                row.append(&info_box);
+
+                                if !peer.is_fleet_hint {
+                                    let pair_btn = gtk4::Button::with_label(tr(
+                                        locale,
+                                        "Trust",
+                                        "设为自有",
+                                    ));
+                                    let ep_pair = ep_cb.clone();
+                                    let tx_pair = tx_cb.clone();
+                                    let addr_pair = addr.clone();
+                                    let name_pair = name.clone();
+                                    let banner_pair = banner_label.clone();
+                                    pair_btn.connect_clicked(move |_| {
+                                        banner_pair.set_text(&match locale {
+                                            Locale::ZhHans => format!(
+                                                "已向「{name_pair}」发起配对请求，请在对方核对 6 位验证码确认。"
+                                            ),
+                                            Locale::En => format!(
+                                                "Pairing request sent to {name_pair} — confirm 6-digit SAS on peer."
+                                            ),
+                                        });
+                                        banner_pair.set_visible(true);
+                                        let ep_c = ep_pair.clone();
+                                        let tx_c = tx_pair.clone();
+                                        let a_c = addr_pair.clone();
+                                        let n_c = name_pair.clone();
+                                        std::thread::spawn(move || {
+                                            let msg = if let Ok(rt) = tokio::runtime::Runtime::new() {
+                                                rt.block_on(async {
+                                                    match IpcClient::connect(&ep_c, "nearlane-linux-gtk").await {
+                                                        Ok(mut cli) => match cli
+                                                            .call(&IpcRequest::PairRequest { target_addr: a_c })
+                                                            .await
+                                                        {
+                                                            Ok(IpcResponse::FleetMember(m)) => match locale {
+                                                                Locale::ZhHans => format!(
+                                                                    "已将「{}」设为自有设备（互传免确认）。",
+                                                                    m.device_name
+                                                                ),
+                                                                Locale::En => format!(
+                                                                    "Paired {} as My Fleet (auto-accept enabled).",
+                                                                    m.device_name
+                                                                ),
+                                                            },
+                                                            Ok(IpcResponse::Error { message, .. }) => message,
+                                                            Err(e) => e.to_string(),
+                                                            _ => format!("Paired {n_c}"),
+                                                        },
+                                                        Err(e) => e.to_string(),
+                                                    }
+                                                })
+                                            } else {
+                                                "Runtime error".into()
+                                            };
+                                            let _ = tx_c.send(UiUpdate::Banner(msg));
+                                            trigger_refresh(ep_c, tx_c);
+                                        });
+                                    });
+                                    row.append(&pair_btn);
+                                }
 
                                 let select_btn =
                                     gtk4::Button::with_label(tr(locale, "Select", "选为目标"));
@@ -1616,7 +1703,6 @@ fn build_ui(app: &adw::Application) {
                                     }
                                 });
 
-                                row.append(&info_box);
                                 row.append(&select_btn);
                                 row.append(&send_btn);
                                 peers_list.append(&row);

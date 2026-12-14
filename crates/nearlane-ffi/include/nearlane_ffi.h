@@ -47,6 +47,16 @@ char *nearlane_mobile_pair_join(
     const char *override_addr
 );
 
+char *nearlane_mobile_pair_request(
+    const MobileNodeHandle *handle,
+    const char *target_addr
+);
+
+char *nearlane_mobile_fleet_revoke(
+    const MobileNodeHandle *handle,
+    const char *spki_hex
+);
+
 char *nearlane_mobile_send_files(
     const MobileNodeHandle *handle,
     const char *target_addr,

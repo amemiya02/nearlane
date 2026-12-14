@@ -278,9 +278,42 @@ class MainActivity : ComponentActivity() {
                                     val obj = runCatching { JSONObject(res) }.getOrDefault(JSONObject())
                                     NearlaneRuntime.setBusy(false)
                                     if (obj.optBoolean("ok", false)) {
-                                        NearlaneRuntime.setBanner("已配对：${obj.optString("device_name")}")
+                                        NearlaneRuntime.setBanner("已配对：${obj.optString("device_name")}（互传免确认）")
                                     } else {
                                         NearlaneRuntime.setBanner("配对失败：${obj.optString("error", res)}")
+                                    }
+                                    NearlaneRuntime.refreshAndSyncReceived(applicationContext)
+                                }
+                            }
+                        },
+                        onPairPeer = { peer ->
+                            ioExecutor.execute {
+                                val h = NearlaneRuntime.nativeHandle
+                                if (h == 0L) {
+                                    NearlaneRuntime.setBanner("本地引擎启动中，请稍候")
+                                    return@execute
+                                }
+                                NearlaneRuntime.setBanner("已向「${peer.name}」发起配对，请在对方确认 6 位验证码")
+                                val res = NearlaneFfiBridge.nativePairRequest(h, peer.address)
+                                val obj = runCatching { JSONObject(res) }.getOrDefault(JSONObject())
+                                if (obj.optBoolean("ok", false)) {
+                                    NearlaneRuntime.setBanner("已将「${obj.optString("device_name", peer.name)}」设为自有设备（互传免确认）")
+                                } else {
+                                    NearlaneRuntime.setBanner("配对未完成：${obj.optString("error", res)}")
+                                }
+                                NearlaneRuntime.refreshAndSyncReceived(applicationContext)
+                            }
+                        },
+                        onRevokeFleet = { member ->
+                            ioExecutor.execute {
+                                val h = NearlaneRuntime.nativeHandle
+                                if (h != 0L) {
+                                    val res = NearlaneFfiBridge.nativeFleetRevoke(h, member.spkiHex)
+                                    val obj = runCatching { JSONObject(res) }.getOrDefault(JSONObject())
+                                    if (obj.optBoolean("ok", false)) {
+                                        NearlaneRuntime.setBanner("已移除自有设备「${member.deviceName}」")
+                                    } else {
+                                        NearlaneRuntime.setBanner("移除失败：${obj.optString("error", res)}")
                                     }
                                     NearlaneRuntime.refreshAndSyncReceived(applicationContext)
                                 }
@@ -908,6 +941,8 @@ fun NearlaneAndroidApp(
     onRespondGuest: (String, Boolean, Boolean) -> Unit,
     onOpenPairing: () -> Unit,
     onJoinPairing: (String) -> Unit,
+    onPairPeer: (PeerUiModel) -> Unit,
+    onRevokeFleet: (FleetMemberUiModel) -> Unit,
     onRefresh: () -> Unit,
     onCheckUpdates: () -> Unit,
     onOpenUrl: (String) -> Unit
@@ -1253,6 +1288,7 @@ fun NearlaneAndroidApp(
                             filePicker.launch(arrayOf("*/*"))
                         }
                     },
+                    onPairPeer = onPairPeer,
                     onRefresh = onRefresh
                 )
 
@@ -1263,6 +1299,7 @@ fun NearlaneAndroidApp(
                         showPairOpenDialog = true
                     },
                     onOpenJoinPairing = { showPairJoinDialog = true },
+                    onRevokeFleet = onRevokeFleet,
                     onRefresh = onRefresh,
                     onCheckUpdates = onCheckUpdates,
                     onOpenUrl = onOpenUrl
@@ -1646,6 +1683,7 @@ private fun SendTabScreen(
     onRemoveStaged: (String) -> Unit,
     onClearStaged: () -> Unit,
     onTapPeer: (PeerUiModel) -> Unit,
+    onPairPeer: (PeerUiModel) -> Unit,
     onRefresh: () -> Unit
 ) {
     val palette = LocalNearlanePalette.current
@@ -1853,6 +1891,23 @@ private fun SendTabScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
+                                if (!peer.isFleet) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = palette.accentSoft,
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .clickable(enabled = !ui.busy) { onPairPeer(peer) }
+                                    ) {
+                                        Text(
+                                            text = "设为自有",
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Medium,
+                                            color = palette.accent
+                                        )
+                                    }
+                                }
                                 if (stagedEntries.isNotEmpty()) {
                                     Button(
                                         enabled = !ui.busy,
@@ -1940,6 +1995,7 @@ private fun SettingsTabScreen(
     ui: NearlaneUiState,
     onOpenPairing: () -> Unit,
     onOpenJoinPairing: () -> Unit,
+    onRevokeFleet: (FleetMemberUiModel) -> Unit,
     onRefresh: () -> Unit,
     onCheckUpdates: () -> Unit,
     onOpenUrl: (String) -> Unit
@@ -1957,8 +2013,51 @@ private fun SettingsTabScreen(
             SettingsGroup(title = "自有设备与配对") {
                 SettingsRow(
                     title = "已配对自有设备",
-                    subtitle = "${ui.fleetCount} 台 · ECDSA P-256 免确认直传"
+                    subtitle = if (ui.fleetMembers.isEmpty()) {
+                        "暂未配对其他设备 · 可在「发送」页点访客旁「设为自有」一键配对"
+                    } else {
+                        "共 ${ui.fleetMembers.size} 台已信任设备 · 互传免确认自动接收"
+                    }
                 )
+                ui.fleetMembers.forEach { member ->
+                    HorizontalDivider(modifier = Modifier.padding(start = 16.dp), thickness = 0.5.dp, color = palette.divider)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Surface(
+                            modifier = Modifier.size(34.dp),
+                            shape = CircleShape,
+                            color = palette.accentSoft
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                SmallVectorIcon(SmallIconKind.SHIELD, palette.accent, 16.dp)
+                            }
+                        }
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            Text(
+                                text = member.deviceName,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "ID ${member.shortId} · 免确认直传",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = palette.textSecondary
+                            )
+                        }
+                        TextButton(onClick = { onRevokeFleet(member) }) {
+                            Text("移除", color = palette.danger, style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
                 HorizontalDivider(modifier = Modifier.padding(start = 16.dp), thickness = 0.5.dp, color = palette.divider)
                 SettingsRow(
                     title = "生成配对链接",
@@ -2157,7 +2256,11 @@ private fun FloatingTransferPill(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "${if (transfer.direction == "send") "发送至" else "接收自"} ${transfer.peerName}",
+                    text = when (transfer.direction) {
+                        "pair" -> "配对 · ${transfer.peerName}"
+                        "send" -> "发送至 ${transfer.peerName}"
+                        else -> "接收自 ${transfer.peerName}"
+                    },
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
                     color = palette.textPrimary,
@@ -2167,7 +2270,8 @@ private fun FloatingTransferPill(
                 )
                 val rightMeta = when {
                     isFailed -> "失败"
-                    isDone -> "已完成"
+                    isDone -> if (transfer.direction == "pair") "已配对" else "已完成"
+                    transfer.status == "waiting_approval" -> "等待确认"
                     transfer.speedBytesPerSec > 0L -> "${formatBytes(transfer.speedBytesPerSec)}/s"
                     else -> transfer.status
                 }
@@ -2195,7 +2299,16 @@ private fun FloatingTransferPill(
                 }
             }
 
-            if (transfer.isActive || isDone) {
+            if (transfer.direction == "pair" && transfer.itemNames.isNotEmpty()) {
+                Text(
+                    text = transfer.itemNames.first(),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontFamily = FontFamily.Monospace,
+                    color = if (isDone) palette.online else palette.accent,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            } else if (transfer.isActive || isDone) {
                 LinearProgressIndicator(
                     progress = { pct },
                     modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
@@ -2234,7 +2347,7 @@ private fun GuestApprovalModal(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = "收到传输请求",
+                    text = if (offer.isPairingRequest) "收到配对请求" else "收到传输请求",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     color = palette.textPrimary
@@ -2266,20 +2379,29 @@ private fun GuestApprovalModal(
                     fontWeight = FontWeight.SemiBold,
                     color = palette.textPrimary
                 )
-                Text(
-                    text = "${offer.totalEntries} 项 · ${formatBytes(offer.totalBytes)}",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = palette.textSecondary
-                )
-                if (offer.fileNames.isNotEmpty()) {
+                if (offer.isPairingRequest) {
                     Text(
-                        text = offer.fileNames.joinToString("、"),
+                        text = "请核对双方 6 位验证码一致。确认后将互相加入「自有设备」，此后互传免弹窗自动接收。",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.textSecondary,
-                        textAlign = TextAlign.Center,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis
+                        textAlign = TextAlign.Center
                     )
+                } else {
+                    Text(
+                        text = "${offer.totalEntries} 项 · ${formatBytes(offer.totalBytes)}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.textSecondary
+                    )
+                    if (offer.fileNames.isNotEmpty()) {
+                        Text(
+                            text = offer.fileNames.joinToString("、"),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textSecondary,
+                            textAlign = TextAlign.Center,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         },
@@ -2289,7 +2411,10 @@ private fun GuestApprovalModal(
                 shape = CircleShape,
                 colors = ButtonDefaults.buttonColors(containerColor = palette.accent)
             ) {
-                Text(stringResource(R.string.guest_accept), fontWeight = FontWeight.SemiBold)
+                Text(
+                    if (offer.isPairingRequest) "确认配对" else stringResource(R.string.guest_accept),
+                    fontWeight = FontWeight.SemiBold
+                )
             }
         },
         dismissButton = {

@@ -79,6 +79,8 @@ pub enum CoreEvent {
         total_bytes: u64,
         top_level_names: Vec<String>,
         has_executable: bool,
+        #[serde(default)]
+        is_pairing_request: bool,
     },
     FleetMemberAdded {
         device_name: String,
@@ -94,7 +96,7 @@ pub enum CoreEvent {
     },
 }
 
-/// Pending Guest offer waiting for human accept/decline decision (60s TTL §6.7).
+/// Pending Guest transfer offer or incoming 1-tap SAS pairing request waiting for user approval.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingGuestOfferInfo {
     pub offer_id: String,
@@ -106,6 +108,8 @@ pub struct PendingGuestOfferInfo {
     pub top_level_names: Vec<String>,
     pub has_executable: bool,
     pub created_at_ms: i64,
+    #[serde(default)]
+    pub is_pairing_request: bool,
 }
 
 /// A recently received text or clipboard snippet retained in memory (no disk write §5.4)
@@ -139,8 +143,30 @@ pub struct ActiveTransferInfo {
 }
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const SAS_PAIR_TIMEOUT: Duration = Duration::from_secs(90);
 const FINISHED_TRANSFER_RETENTION_MS: i64 = 10 * 60 * 1000;
 const MAX_TRACKED_TRANSFERS: usize = 32;
+
+fn format_sas_display(raw: &str) -> String {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() == 6 {
+        format!("{} {}", &digits[..3], &digits[3..])
+    } else {
+        raw.to_string()
+    }
+}
+
+fn extract_short_device_id(instance_id: &str) -> Option<String> {
+    let label = instance_id.split('.').next()?.trim();
+    let rest = label
+        .strip_prefix("nl-")
+        .or_else(|| label.strip_prefix("NL-"))?;
+    if rest.len() >= 8 && rest.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(rest[..8].to_ascii_lowercase())
+    } else {
+        None
+    }
+}
 
 fn is_terminal_transfer_status(status: &str) -> bool {
     matches!(status, "completed" | "failed" | "cancelled")
@@ -245,6 +271,7 @@ pub struct NearlaneEngine {
     pairing_window: Arc<Mutex<Option<PairingWindow>>>,
     guest_gatekeeper: Arc<Mutex<GuestGatekeeper>>,
     pending_guest_offers: Arc<Mutex<HashMap<String, PendingGuestEntry>>>,
+    peer_addr_spki: Arc<RwLock<HashMap<SocketAddr, SpkiHash>>>,
     recent_texts: Arc<Mutex<VecDeque<ReceivedTextItem>>>,
     transfers: Arc<Mutex<VecDeque<ActiveTransferInfo>>>,
     active_links: Arc<RwLock<HashMap<[u8; 16], Arc<MultiPathLink>>>>,
@@ -382,6 +409,7 @@ impl NearlaneEngine {
             pairing_window: Arc::new(Mutex::new(None)),
             guest_gatekeeper,
             pending_guest_offers: Arc::new(Mutex::new(HashMap::new())),
+            peer_addr_spki: Arc::new(RwLock::new(HashMap::new())),
             recent_texts: Arc::new(Mutex::new(VecDeque::with_capacity(32))),
             transfers: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_TRACKED_TRANSFERS))),
             active_links: Arc::new(RwLock::new(HashMap::new())),
@@ -545,6 +573,7 @@ impl NearlaneEngine {
             }
             self.store.save_roster(&roster)?;
         }
+        self.peer_addr_spki.write().insert(target_addr, peer_spki_hash);
 
         let member = self
             .roster
@@ -565,6 +594,220 @@ impl NearlaneEngine {
         Ok(member)
     }
 
+    /// Initiate a 1-tap interactive SAS pairing request directly to a nearby device (`pair_mode::SAS_NUMERIC`).
+    ///
+    /// Both endpoints compute the exact same TLS 1.3 6-digit SAS code; once the receiver taps Accept,
+    /// both sides exchange permanent ECDSA P-256 Fleet identities and enable zero-prompt auto-accept transfers.
+    pub async fn request_sas_pairing(&self, target_addr: SocketAddr) -> Result<FleetMember, CoreError> {
+        let mut rand_id = [0u8; 8];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut rand_id);
+        let tid_hex = format!("pair-{}", hex::encode(rand_id));
+        let local_name = self.settings.read().device_name.clone();
+
+        self.register_transfer(ActiveTransferInfo {
+            transfer_id_hex: tid_hex.clone(),
+            direction: "pair".into(),
+            peer_name: target_addr.to_string(),
+            item_names: vec!["正在发起配对请求…".into()],
+            status: "connecting".into(),
+            bytes_transferred: 0,
+            total_bytes: 0,
+            entries_completed: 0,
+            total_entries: 1,
+            speed_bytes_per_sec: 0,
+            error_message: None,
+            updated_at_ms: now_unix_ms(),
+        });
+
+        let fail_pair = |peer_label: &str, err_msg: String| {
+            Self::update_transfer_state(&self.transfers, &tid_hex, |t| {
+                t.peer_name = peer_label.to_string();
+                t.status = "failed".into();
+                t.error_message = Some(err_msg);
+            });
+        };
+
+        let tuning = EndpointTuning::default();
+        let client = match create_client_endpoint(
+            None,
+            self.identity.clone(),
+            &local_name,
+            TrustPolicy::AcceptAnyP256,
+            vec![ALPN_PAIR.to_vec()],
+            &tuning,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                fail_pair(&target_addr.to_string(), e.to_string());
+                return Err(e.into());
+            }
+        };
+
+        let connecting = match client
+            .connect(target_addr, "nearlane.local")
+            .map_err(nearlane_transport::TransportError::Connect)
+        {
+            Ok(c) => c,
+            Err(e) => {
+                fail_pair(&target_addr.to_string(), e.to_string());
+                return Err(e.into());
+            }
+        };
+
+        let conn = match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                let te = nearlane_transport::TransportError::Connection(e);
+                fail_pair(&target_addr.to_string(), describe_transport_error(&te));
+                return Err(te.into());
+            }
+            Err(_) => {
+                let msg = format!("连接 {target_addr} 超时");
+                fail_pair(&target_addr.to_string(), msg.clone());
+                return Err(CoreError::Invalid(msg));
+            }
+        };
+
+        let (peer_spki_der, peer_spki_hash) = peer_spki_from_connection(&conn)?;
+        if peer_spki_hash == self.identity.spki_hash() {
+            let msg = "无法与本机配对".to_string();
+            fail_pair(&local_name, msg.clone());
+            return Err(CoreError::Invalid(msg));
+        }
+        let sas_code = export_sas_code(&conn).unwrap_or_else(|_| "000000".into());
+        let sas_pretty = format_sas_display(&sas_code);
+
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(nearlane_transport::TransportError::Connection)?;
+
+        let hello = PairHello {
+            proto_major: nearlane_proto::PROTO_MAJOR,
+            proto_minor: nearlane_proto::PROTO_MINOR,
+            mode: pair_mode::SAS_NUMERIC,
+            device_name: local_name,
+        };
+        write_envelope_async(
+            &mut send,
+            nearlane_proto::frame_type::PAIR_HELLO,
+            &hello,
+            MAX_CONTROL_FRAME_BYTES,
+        )
+        .await?;
+
+        let peer_hello_raw = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            read_envelope_async(&mut recv, MAX_CONTROL_FRAME_BYTES),
+        )
+        .await
+        .map_err(|_| CoreError::Invalid("配对握手超时".into()))??
+        .ok_or(nearlane_proto::ProtoError::UnexpectedEof)?;
+        let WireFrame::PairHello(peer_hello) = WireFrame::decode(peer_hello_raw)? else {
+            return Err(CoreError::Invalid("expected PairHello".into()));
+        };
+
+        Self::update_transfer_state(&self.transfers, &tid_hex, |t| {
+            t.peer_name = peer_hello.device_name.clone();
+            t.item_names = vec![format!("请在对方设备确认配对 · SAS {sas_pretty}")];
+            t.status = "waiting_approval".into();
+        });
+
+        let proof = PairProof {
+            one_time_token: [0u8; 16],
+            accepted: true,
+        };
+        write_envelope_async(
+            &mut send,
+            nearlane_proto::frame_type::PAIR_PROOF,
+            &proof,
+            MAX_CONTROL_FRAME_BYTES,
+        )
+        .await?;
+
+        let confirm_raw = match tokio::time::timeout(
+            SAS_PAIR_TIMEOUT,
+            read_envelope_async(&mut recv, MAX_CONTROL_FRAME_BYTES),
+        )
+        .await
+        {
+            Ok(Ok(Some(raw))) => raw,
+            Ok(Ok(None)) => {
+                let msg = "对方已取消配对或断开连接".to_string();
+                fail_pair(&peer_hello.device_name, msg.clone());
+                return Err(CoreError::Invalid(msg));
+            }
+            Ok(Err(e)) => {
+                fail_pair(&peer_hello.device_name, e.to_string());
+                return Err(e.into());
+            }
+            Err(_) => {
+                let msg = "等待对方确认配对超时（90s）".to_string();
+                fail_pair(&peer_hello.device_name, msg.clone());
+                return Err(CoreError::Invalid(msg));
+            }
+        };
+
+        let WireFrame::PairConfirm(confirm) = WireFrame::decode(confirm_raw)? else {
+            let msg = "expected PairConfirm".to_string();
+            fail_pair(&peer_hello.device_name, msg.clone());
+            return Err(CoreError::Invalid(msg));
+        };
+        if !confirm.accepted {
+            let msg = "对方拒绝了配对请求".to_string();
+            fail_pair(&peer_hello.device_name, msg.clone());
+            return Err(CoreError::Invalid(msg));
+        }
+
+        {
+            let mut roster = self.roster.write();
+            if let Some(ref ru) = confirm.roster_update {
+                roster.apply_roster_update(ru, Some(peer_spki_hash))?;
+            }
+            if let Some(ref pk) = confirm.presence_key {
+                roster.apply_presence_key_update(pk, Some(peer_spki_hash))?;
+            }
+            if !roster.is_trusted_member(&peer_spki_hash) {
+                roster.introduce_member(
+                    self.identity.as_ref(),
+                    peer_spki_der,
+                    peer_hello.device_name.clone(),
+                )?;
+            }
+            self.store.save_roster(&roster)?;
+        }
+        self.peer_addr_spki.write().insert(target_addr, peer_spki_hash);
+
+        let member = self
+            .roster
+            .read()
+            .members
+            .get(&peer_spki_hash)
+            .cloned()
+            .ok_or_else(|| CoreError::Invalid("paired member missing from roster".into()))?;
+
+        Self::update_transfer_state(&self.transfers, &tid_hex, |t| {
+            t.peer_name = member.device_name.clone();
+            t.item_names = vec!["已设为自有设备（互传免确认）".into()];
+            t.status = "completed".into();
+            t.entries_completed = 1;
+        });
+
+        let _ = self.events_tx.send(CoreEvent::FleetMemberAdded {
+            device_name: member.device_name.clone(),
+            spki_hex: member.spki_hash.to_hex(),
+            introducer_spki_hex: member.introducer_spki_hash.to_hex(),
+        });
+        self.logger.log_event(
+            "info",
+            "PAIR_SAS_SUCCESS",
+            &format!("paired peer {} via SAS", peer_spki_hash.device_id().short_display()),
+        );
+
+        conn.close(0u32.into(), b"paired");
+        Ok(member)
+    }
+
     /// Revoke a Fleet member, rotating Fleet presence key immediately (§5.1).
     pub fn revoke_fleet_member(&self, target: SpkiHash) -> Result<(), CoreError> {
         {
@@ -572,6 +815,7 @@ impl NearlaneEngine {
             roster.revoke_member(self.identity.as_ref(), target)?;
             self.store.save_roster(&roster)?;
         }
+        self.peer_addr_spki.write().retain(|_, h| *h != target);
         self.unicast_cache.write().remove_peer(&target);
         let _ = self.store.save_unicast_cache(&self.unicast_cache.read());
         let _ = self.events_tx.send(CoreEvent::FleetMemberRevoked {
@@ -601,10 +845,80 @@ impl NearlaneEngine {
     }
 
     pub fn discovered_peers(&self) -> Vec<DiscoveredPeer> {
-        self.mdns
+        let mut peers = self
+            .mdns
             .as_ref()
             .map(|m| m.snapshot())
-            .unwrap_or_default()
+            .unwrap_or_default();
+
+        let roster = self.roster.read();
+        let addr_map = self.peer_addr_spki.read();
+        let self_spki = self.identity.spki_hash();
+
+        let mut active_by_short_id: HashMap<String, (SpkiHash, String)> = HashMap::new();
+        for m in roster.active_members() {
+            if m.spki_hash == self_spki {
+                continue;
+            }
+            active_by_short_id.insert(
+                m.spki_hash.device_id().short_display().to_ascii_lowercase(),
+                (m.spki_hash, m.device_name.clone()),
+            );
+        }
+
+        for peer in &mut peers {
+            let matched = extract_short_device_id(&peer.instance_id)
+                .and_then(|sid| active_by_short_id.get(&sid).cloned())
+                .or_else(|| {
+                    peer.addresses.iter().find_map(|addr| {
+                        let spki = addr_map.get(addr).copied()?;
+                        if spki != self_spki && roster.is_trusted_member(&spki) {
+                            let name = roster
+                                .members
+                                .get(&spki)
+                                .map(|m| m.device_name.clone())
+                                .unwrap_or_default();
+                            Some((spki, name))
+                        } else {
+                            None
+                        }
+                    })
+                });
+
+            if let Some((spki, roster_name)) = matched {
+                peer.is_fleet_hint = true;
+                peer.known_spki_hash = Some(spki);
+                if peer.device_name.is_none() && !roster_name.is_empty() {
+                    peer.device_name = Some(roster_name);
+                }
+            } else if peer
+                .known_spki_hash
+                .is_some_and(|h| !roster.is_trusted_member(&h))
+            {
+                peer.is_fleet_hint = false;
+                peer.known_spki_hash = None;
+            }
+        }
+        peers
+    }
+
+    fn resolve_fleet_spki_for_addr(&self, target_addr: SocketAddr) -> Option<SpkiHash> {
+        let self_spki = self.identity.spki_hash();
+        for peer in self.discovered_peers() {
+            if peer.addresses.contains(&target_addr) {
+                if let Some(spki) = peer.known_spki_hash {
+                    if spki != self_spki && self.roster.read().is_trusted_member(&spki) {
+                        return Some(spki);
+                    }
+                }
+            }
+        }
+        let cached = self.peer_addr_spki.read().get(&target_addr).copied()?;
+        if cached != self_spki && self.roster.read().is_trusted_member(&cached) {
+            Some(cached)
+        } else {
+            None
+        }
     }
 
     pub fn fleet_members(&self) -> Vec<FleetMember> {
@@ -740,7 +1054,10 @@ impl NearlaneEngine {
         prepared: nearlane_transport::PreparedTransfer,
     ) -> Result<SendResult, CoreError> {
         let tid_hex = hex::encode(prepared.transfer_id);
-        let is_fleet = fleet_pin.is_some();
+        let resolved_pin = fleet_pin
+            .filter(|h| self.roster.read().is_trusted_member(h))
+            .or_else(|| self.resolve_fleet_spki_for_addr(target_addr));
+        let is_fleet = resolved_pin.is_some();
         let total_entries = prepared.items.len() as u64;
         let total_bytes = prepared.total_bytes;
 
@@ -798,7 +1115,7 @@ impl NearlaneEngine {
         } else {
             self.guest_identity.current()
         };
-        let policy = match fleet_pin {
+        let policy = match resolved_pin {
             Some(pin) => TrustPolicy::PinExact(pin),
             None => TrustPolicy::AcceptAnyP256,
         };
@@ -875,9 +1192,19 @@ impl NearlaneEngine {
             }
         };
 
+        if is_fleet {
+            self.peer_addr_spki
+                .write()
+                .insert(target_addr, link.peer_spki_hash);
+        }
+
         Self::update_transfer_state(&self.transfers, &tid_hex, |t| {
             t.peer_name = link.peer_device_name.clone();
-            t.status = "waiting_approval".into();
+            t.status = if is_fleet {
+                "transferring".into()
+            } else {
+                "waiting_approval".into()
+            };
         });
 
         // Propagate Fleet roster if connected to a Fleet member
@@ -1168,12 +1495,67 @@ impl NearlaneEngine {
             return Err(CoreError::Invalid("expected PairProof".into()));
         };
 
-        let verified = {
-            let mut guard = self.pairing_window.lock();
-            match guard.as_mut() {
-                Some(win) => win.verify_token(&proof.one_time_token).is_ok(),
-                None => false,
+        let verified = match peer_hello.mode {
+            pair_mode::QR_PINNED => {
+                let mut guard = self.pairing_window.lock();
+                match guard.as_mut() {
+                    Some(win) => win.verify_token(&proof.one_time_token).is_ok(),
+                    None => false,
+                }
             }
+            pair_mode::SAS_NUMERIC => {
+                if self.roster.read().is_trusted_member(&peer_spki_hash) {
+                    true
+                } else if self.guest_gatekeeper.lock().try_admit_offer(peer_spki_hash).is_err() {
+                    false
+                } else {
+                    let sas_code = export_sas_code(&conn).unwrap_or_else(|_| "000000".into());
+                    let mut rand_id = [0u8; 8];
+                    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut rand_id);
+                    let offer_id = format!("pair-{}", hex::encode(rand_id));
+                    let info = PendingGuestOfferInfo {
+                        offer_id: offer_id.clone(),
+                        peer_name: peer_hello.device_name.clone(),
+                        peer_spki_hex: peer_spki_hash.to_hex(),
+                        sas_code: sas_code.clone(),
+                        total_entries: 0,
+                        total_bytes: 0,
+                        top_level_names: vec!["请求配对为自有设备（确认后互传免弹窗）".into()],
+                        has_executable: false,
+                        created_at_ms: now_unix_ms(),
+                        is_pairing_request: true,
+                    };
+                    let (tx, rx) = oneshot::channel();
+                    self.pending_guest_offers.lock().insert(
+                        offer_id.clone(),
+                        PendingGuestEntry {
+                            info: info.clone(),
+                            peer_spki: peer_spki_hash,
+                            responder: tx,
+                        },
+                    );
+                    let _ = self.events_tx.send(CoreEvent::GuestOfferPending {
+                        offer_id: info.offer_id,
+                        peer_name: info.peer_name,
+                        peer_spki_hex: info.peer_spki_hex,
+                        sas_code: info.sas_code,
+                        total_entries: 0,
+                        total_bytes: 0,
+                        top_level_names: info.top_level_names,
+                        has_executable: false,
+                        is_pairing_request: true,
+                    });
+                    match tokio::time::timeout(SAS_PAIR_TIMEOUT, rx).await {
+                        Ok(Ok(yes)) => yes,
+                        _ => {
+                            self.pending_guest_offers.lock().remove(&offer_id);
+                            self.guest_gatekeeper.lock().release_offer(&peer_spki_hash);
+                            false
+                        }
+                    }
+                }
+            }
+            _ => false,
         };
 
         if !verified {
@@ -1189,17 +1571,26 @@ impl NearlaneEngine {
                 MAX_CONTROL_FRAME_BYTES,
             )
             .await;
-            return Err(CoreError::Invalid("pairing token rejected or window closed".into()));
+            return Err(CoreError::Invalid("pairing rejected, expired, or window closed".into()));
         }
 
         // Introduce peer into our Fleet roster & send signed RosterUpdate + PresenceKeyUpdate (§5.1)
         let (ru, pk, member) = {
             let mut roster = self.roster.write();
-            let member = roster.introduce_member(
-                self.identity.as_ref(),
-                peer_spki_der,
-                peer_hello.device_name.clone(),
-            )?;
+            let member = if let Some(existing) = roster
+                .members
+                .get(&peer_spki_hash)
+                .filter(|_| roster.is_trusted_member(&peer_spki_hash))
+                .cloned()
+            {
+                existing
+            } else {
+                roster.introduce_member(
+                    self.identity.as_ref(),
+                    peer_spki_der,
+                    peer_hello.device_name.clone(),
+                )?
+            };
             self.store.save_roster(&roster)?;
             (
                 roster.to_wire_update(),
@@ -1601,6 +1992,7 @@ impl NearlaneEngine {
                 top_level_names: offer.top_level_names.clone(),
                 has_executable,
                 created_at_ms: now_unix_ms(),
+                is_pairing_request: false,
             };
             let (tx, rx) = oneshot::channel();
             self.pending_guest_offers.lock().insert(
@@ -1620,6 +2012,7 @@ impl NearlaneEngine {
                 total_bytes: info.total_bytes,
                 top_level_names: info.top_level_names,
                 has_executable: info.has_executable,
+                is_pairing_request: false,
             });
 
             let accepted = match tokio::time::timeout(GUEST_OFFER_TIMEOUT, rx).await {
@@ -1670,4 +2063,90 @@ fn build_accepted_link(
         negotiated_caps,
         primary,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sas_pairing_enables_zero_prompt_auto_accept_transfers() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let recv_b = dir_b.path().join("recv");
+        std::fs::create_dir_all(&recv_b).unwrap();
+
+        let alice = NearlaneEngine::start(EngineConfig {
+            data_dir: dir_a.path().to_path_buf(),
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            listen_port: Some(0),
+            device_name: Some("Alice Mac".into()),
+            enable_mdns: false,
+            enable_keepalive: false,
+            space_reserve_bytes: 1024 * 1024,
+        })
+        .await
+        .unwrap();
+
+        let bob = NearlaneEngine::start(EngineConfig {
+            data_dir: dir_b.path().to_path_buf(),
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            listen_port: Some(0),
+            device_name: Some("Bob Android".into()),
+            enable_mdns: false,
+            enable_keepalive: false,
+            space_reserve_bytes: 1024 * 1024,
+        })
+        .await
+        .unwrap();
+        bob.set_default_receive_dir(recv_b.clone()).unwrap();
+
+        let bob_addr = bob.listen_addr;
+        let bob_clone = Arc::clone(&bob);
+        let approver = tokio::spawn(async move {
+            for _ in 0..80 {
+                let offers = bob_clone.pending_guest_offers();
+                if let Some(o) = offers.into_iter().find(|x| x.is_pairing_request) {
+                    assert_eq!(o.peer_name, "Alice Mac");
+                    assert_eq!(o.sas_code.len(), 6);
+                    bob_clone.respond_guest_offer(&o.offer_id, true, false).unwrap();
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("Bob never received SAS pairing request");
+        });
+
+        let paired = alice.request_sas_pairing(bob_addr).await.unwrap();
+        approver.await.unwrap();
+        assert_eq!(paired.device_name, "Bob Android");
+        assert!(alice.roster.read().is_trusted_member(&bob.spki_hash()));
+        assert!(bob.roster.read().is_trusted_member(&alice.spki_hash()));
+
+        // Send a file WITHOUT explicitly passing fleet_pin: engine must auto-resolve Fleet SPKI
+        // and Bob must auto-accept with ZERO Guest approval popups!
+        let sample = dir_a.path().join("auto-fleet.txt");
+        std::fs::write(&sample, b"hello paired fleet!").unwrap();
+        let res = alice
+            .send_files(bob_addr, None, vec![sample], false)
+            .await
+            .unwrap();
+        assert_eq!(res.ack.committed_entries, 1);
+        assert!(bob.pending_guest_offers().is_empty());
+        assert_eq!(
+            std::fs::read(recv_b.join("auto-fleet.txt")).unwrap(),
+            b"hello paired fleet!"
+        );
+
+        // Verify short device ID helper matches mDNS instance labels cleanly
+        let short = bob.device_id().short_display();
+        assert_eq!(
+            extract_short_device_id(&format!("nl-{short}._nearlane._udp.local")),
+            Some(short.to_ascii_lowercase())
+        );
+
+        // Revoking removes peer from trusted Fleet
+        bob.revoke_fleet_member(alice.spki_hash()).unwrap();
+        assert!(!bob.roster.read().is_trusted_member(&alice.spki_hash()));
+    }
 }

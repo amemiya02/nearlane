@@ -580,6 +580,47 @@ final class NearlaneViewModel: ObservableObject {
         }
     }
 
+    func requestSasPairing(to address: String, displayName: String) {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let ipc = self.ipc
+        setBanner(
+            tr(
+                "Pairing request sent to \(displayName) — confirm the 6-digit SAS code on the other device.",
+                "已向「\(displayName)」发起配对请求，请在对方设备上核对 6 位验证码并确认。"
+            ),
+            kind: .info
+        )
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            self?.refreshAll()
+        }
+        Task.detached {
+            do {
+                let member = try ipc.call(
+                    method: "PairRequest",
+                    params: ["target_addr": trimmed],
+                    as: FleetMemberDTO.self
+                )
+                await MainActor.run {
+                    self.setBanner(
+                        tr(
+                            "Paired \(member.device_name) as My Fleet (auto-accept enabled).",
+                            "已将「\(member.device_name)」设为自有设备，此后互传免弹窗自动接收。"
+                        ),
+                        kind: .success
+                    )
+                    self.refreshAll()
+                }
+            } catch {
+                await MainActor.run {
+                    self.setBanner(error.localizedDescription, kind: .error)
+                    self.refreshAll()
+                }
+            }
+        }
+    }
+
     func respondGuest(offerID: String, accept: Bool, block: Bool) {
         let ipc = self.ipc
         Task.detached {
@@ -1359,10 +1400,18 @@ struct DevicesView: View {
             }
 
             ForEach(model.guestOffers) { offer in
+                let isPairing = offer.is_pairing_request == true
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 10) {
                         Text(offer.peer_name)
                             .font(.subheadline.weight(.semibold))
+                        if isPairing {
+                            Text(tr("Pairing", "配对请求"))
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color.accentColor.opacity(0.16), in: Capsule())
+                        }
                         Text("SAS \(offer.sas_code)")
                             .font(.caption.monospaced().bold())
                             .padding(.horizontal, 8)
@@ -1370,7 +1419,7 @@ struct DevicesView: View {
                             .background(Color.nearlaneVermilion.opacity(0.16), in: Capsule())
                             .foregroundStyle(Color.nearlaneVermilion)
                         Spacer()
-                        Button(tr("Accept", "接受")) {
+                        Button(isPairing ? tr("Confirm Pair", "确认配对") : tr("Accept", "接受")) {
                             model.respondGuest(offerID: offer.offer_id, accept: true, block: false)
                         }
                         .buttonStyle(.borderedProminent)
@@ -1382,10 +1431,16 @@ struct DevicesView: View {
                         .controlSize(.small)
                     }
 
-                    Text("\(offer.total_entries) \(tr("item(s)", "项")) (\(formatBinaryBytes(offer.total_bytes))) · \(offer.top_level_names.map(sanitizeDisplayFilename).joined(separator: ", "))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                    if isPairing {
+                        Text(tr("Confirm 6-digit SAS matches to add this device to My Fleet (auto-accept transfers).", "核对双方 6 位验证码一致后确认配对，此后互传将免弹窗自动接收。"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("\(offer.total_entries) \(tr("item(s)", "项")) (\(formatBinaryBytes(offer.total_bytes))) · \(offer.top_level_names.map(sanitizeDisplayFilename).joined(separator: ", "))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
 
                     if offer.has_executable {
                         Label(
@@ -1802,6 +1857,13 @@ struct DevicesView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
+                        if !peer.is_fleet_hint, let addr = peer.addresses.first {
+                            Button(tr("Trust as Fleet", "设为自有")) {
+                                model.requestSasPairing(to: addr, displayName: peer.device_name ?? addr)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(Color.nearlaneVermilion)
+                        }
                         Button(tr("Select", "选为目标")) {
                             if let addr = peer.addresses.first {
                                 model.manualTargetAddr = addr
@@ -1951,7 +2013,7 @@ struct GuestOffersView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     HStack(spacing: 10) {
-                        Button(tr("Accept", "接受")) {
+                        Button(offer.is_pairing_request == true ? tr("Confirm Pair", "确认配对") : tr("Accept", "接受")) {
                             model.respondGuest(offerID: offer.offer_id, accept: true, block: false)
                         }
                         .buttonStyle(.borderedProminent)

@@ -38,7 +38,14 @@ data class GuestOfferUiModel(
     val totalEntries: Long,
     val totalBytes: Long,
     val fileNames: List<String>,
-    val hasExecutable: Boolean
+    val hasExecutable: Boolean,
+    val isPairingRequest: Boolean = false
+)
+
+data class FleetMemberUiModel(
+    val spkiHex: String,
+    val deviceName: String,
+    val shortId: String
 )
 
 data class ReceivedTextUiModel(
@@ -100,6 +107,7 @@ data class NearlaneUiState(
     val transfers: List<ActiveTransferUiModel> = emptyList(),
     val receivedFiles: List<ReceivedFileUiModel> = emptyList(),
     val fleetCount: Int = 1,
+    val fleetMembers: List<FleetMemberUiModel> = emptyList(),
     val pairingUri: String = "",
     val statusBanner: String? = null,
     val busy: Boolean = false,
@@ -137,6 +145,12 @@ object NearlaneFfiBridge {
 
     @JvmStatic
     external fun nativePairJoin(handle: Long, qrUri: String, overrideAddr: String?): String
+
+    @JvmStatic
+    external fun nativePairRequest(handle: Long, targetAddr: String): String
+
+    @JvmStatic
+    external fun nativeFleetRevoke(handle: Long, spkiHex: String): String
 
     @JvmStatic
     external fun nativeGuestRespond(
@@ -397,9 +411,10 @@ object NearlaneRuntime {
             } else {
                 val existingIsV4 = !existing.address.startsWith("[")
                 val newIsV4 = !peer.address.startsWith("[")
-                if (!existingIsV4 && newIsV4) {
-                    mergedByKey[key] = peer
-                }
+                val mergedFleet = existing.isFleet || peer.isFleet
+                val mergedSpki = existing.spkiHex ?: peer.spkiHex
+                val base = if (!existingIsV4 && newIsV4) peer else existing
+                mergedByKey[key] = base.copy(isFleet = mergedFleet, spkiHex = mergedSpki)
             }
         }
 
@@ -444,7 +459,24 @@ object NearlaneRuntime {
                     totalEntries = o.optLong("total_entries", 0),
                     totalBytes = o.optLong("total_bytes", 0),
                     fileNames = names,
-                    hasExecutable = o.optBoolean("has_executable", false)
+                    hasExecutable = o.optBoolean("has_executable", false),
+                    isPairingRequest = o.optBoolean("is_pairing_request", false)
+                )
+            )
+        }
+
+        val selfSpki = obj.optString("spki_hash", "").lowercase()
+        val fleetMembers = mutableListOf<FleetMemberUiModel>()
+        val rawFleet = obj.optJSONArray("fleet_members") ?: JSONArray()
+        for (i in 0 until rawFleet.length()) {
+            val fm = rawFleet.optJSONObject(i) ?: continue
+            val spki = fm.optString("spki_hash", "")
+            if (spki.isBlank() || spki.lowercase() == selfSpki) continue
+            fleetMembers.add(
+                FleetMemberUiModel(
+                    spkiHex = spki,
+                    deviceName = fm.optString("device_name", "Nearlane").ifBlank { "Nearlane" },
+                    shortId = spki.take(8)
                 )
             )
         }
@@ -513,6 +545,7 @@ object NearlaneRuntime {
                 visibility = obj.optString("visibility", "Everyone"),
                 receiveDir = obj.optString("receive_dir", ""),
                 fleetCount = obj.optInt("fleet_count", 1),
+                fleetMembers = fleetMembers,
                 peers = mergedByKey.values.toList(),
                 guestOffers = offers,
                 recentTexts = recentTexts,

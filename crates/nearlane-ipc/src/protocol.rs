@@ -88,6 +88,9 @@ pub enum IpcRequest {
         qr_uri: String,
         override_addr: Option<String>,
     },
+    PairRequest {
+        target_addr: String,
+    },
     FleetList,
     FleetRevoke {
         spki_hex: String,

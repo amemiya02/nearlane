@@ -56,6 +56,16 @@ struct MobileGuestOfferDTO: Decodable, Identifiable, Sendable {
     let total_bytes: UInt64
     let top_level_names: [String]
     let has_executable: Bool
+    let is_pairing_request: Bool?
+}
+
+struct MobileFleetMemberDTO: Decodable, Identifiable, Sendable {
+    var id: String { spki_hash }
+    let spki_hash: String
+    let device_name: String
+    let added_at_ms: Int64?
+
+    var shortId: String { String(spki_hash.prefix(8)) }
 }
 
 struct MobileReceivedTextDTO: Decodable, Identifiable, Sendable {
@@ -102,6 +112,7 @@ struct MobileStatusDTO: Decodable, Sendable {
     let visibility: String?
     let receive_dir: String?
     let fleet_count: Int?
+    let fleet_members: [MobileFleetMemberDTO]?
     let peers: [MobilePeerDTO]?
     let pending_guest_offers: [MobileGuestOfferDTO]?
     let recent_texts: [MobileReceivedTextDTO]?
@@ -198,6 +209,36 @@ final class NearlaneMobileFfi: @unchecked Sendable {
             }
             return nearlane_mobile_pair_join(cur, uPtr, nil)
         }
+        guard let rawPtr else {
+            return MobileActionResultDTO(ok: false, error: "Null response", committed: nil, bytes_sent: nil, device_name: nil)
+        }
+        defer { nearlane_mobile_free_string(rawPtr) }
+        let json = String(cString: rawPtr)
+        return (try? JSONDecoder().decode(MobileActionResultDTO.self, from: Data(json.utf8)))
+            ?? MobileActionResultDTO(ok: false, error: json, committed: nil, bytes_sent: nil, device_name: nil)
+    }
+
+    func pairRequest(targetAddr: String) -> MobileActionResultDTO {
+        let cur = lock.withLock { handle }
+        guard let cur else {
+            return MobileActionResultDTO(ok: false, error: "Engine not running", committed: nil, bytes_sent: nil, device_name: nil)
+        }
+        let rawPtr: UnsafeMutablePointer<CChar>? = targetAddr.withCString { nearlane_mobile_pair_request(cur, $0) }
+        guard let rawPtr else {
+            return MobileActionResultDTO(ok: false, error: "Null response", committed: nil, bytes_sent: nil, device_name: nil)
+        }
+        defer { nearlane_mobile_free_string(rawPtr) }
+        let json = String(cString: rawPtr)
+        return (try? JSONDecoder().decode(MobileActionResultDTO.self, from: Data(json.utf8)))
+            ?? MobileActionResultDTO(ok: false, error: json, committed: nil, bytes_sent: nil, device_name: nil)
+    }
+
+    func revokeFleetMember(spkiHex: String) -> MobileActionResultDTO {
+        let cur = lock.withLock { handle }
+        guard let cur else {
+            return MobileActionResultDTO(ok: false, error: "Engine not running", committed: nil, bytes_sent: nil, device_name: nil)
+        }
+        let rawPtr: UnsafeMutablePointer<CChar>? = spkiHex.withCString { nearlane_mobile_fleet_revoke(cur, $0) }
         guard let rawPtr else {
             return MobileActionResultDTO(ok: false, error: "Null response", committed: nil, bytes_sent: nil, device_name: nil)
         }
@@ -373,6 +414,7 @@ final class NearlaneMobileCoordinator: ObservableObject {
     @Published var deviceName: String = UIDevice.current.name
     @Published var visibilityMode: String = "Everyone"
     @Published var fleetCount: Int = 1
+    @Published var pairedDevices: [MobileFleetMemberDTO] = []
     @Published var discoveredPeers: [MobilePeerDTO] = []
     @Published var guestOffers: [MobileGuestOfferDTO] = []
     @Published var receivedTexts: [MobileReceivedTextDTO] = []
@@ -491,6 +533,8 @@ final class NearlaneMobileCoordinator: ObservableObject {
                 self.deviceName = st.device_name ?? UIDevice.current.name
                 self.visibilityMode = st.visibility ?? "Everyone"
                 self.fleetCount = st.fleet_count ?? 1
+                let selfSpki = (st.spki_hash ?? "").lowercased()
+                self.pairedDevices = (st.fleet_members ?? []).filter { $0.spki_hash.lowercased() != selfSpki }
                 self.discoveredPeers = st.peers ?? []
                 self.guestOffers = st.pending_guest_offers ?? []
                 self.receivedTexts = st.recent_texts ?? []
@@ -533,16 +577,59 @@ final class NearlaneMobileCoordinator: ObservableObject {
         }
     }
 
-    func respondGuestOffer(offerId: String, accept: Bool, block: Bool = false) {
+    func respondGuestOffer(offerId: String, accept: Bool, isPairing: Bool = false, block: Bool = false) {
         let ffi = self.ffi
         Task.detached {
             _ = ffi.respondGuest(offerId: offerId, accept: accept, block: block)
             await MainActor.run {
-                self.showToast(
-                    accept
-                        ? tr("Accepted — saving to Files/Nearlane", "已接受，正在保存至「文件/Nearlane」")
-                        : tr("Declined transfer", "已拒绝该传入传输")
-                )
+                if isPairing {
+                    self.showToast(
+                        accept
+                            ? tr("Paired as My Fleet (auto-accept enabled)", "已确认配对为自有设备（互传免弹窗）")
+                            : tr("Declined pairing request", "已拒绝配对请求")
+                    )
+                } else {
+                    self.showToast(
+                        accept
+                            ? tr("Accepted — saving to Files/Nearlane", "已接受，正在保存至「文件/Nearlane」")
+                            : tr("Declined transfer", "已拒绝该传入传输")
+                    )
+                }
+                self.refreshFromEngine()
+            }
+        }
+    }
+
+    func requestSasPairing(to targetAddr: String, displayName: String) {
+        let addr = targetAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !addr.isEmpty else { return }
+        let ffi = self.ffi
+        showToast(tr("Pairing request sent to \(displayName) — verify 6-digit SAS", "已向「\(displayName)」发起配对，请在对方确认 6 位验证码"))
+        Task.detached {
+            let res = ffi.pairRequest(targetAddr: addr)
+            await MainActor.run {
+                if res.ok {
+                    self.showToast(tr("Paired with \(res.device_name ?? displayName)", "已将「\(res.device_name ?? displayName)」设为自有设备（互传免确认）"))
+                } else {
+                    self.showToast(tr("Pairing failed: \(res.error ?? "error")", "配对未完成：\(res.error ?? "未知错误")"))
+                }
+                self.refreshFromEngine()
+            }
+        }
+    }
+
+    func revokeFleetMember(_ member: MobileFleetMemberDTO) {
+        let ffi = self.ffi
+        let spki = member.spki_hash
+        let name = member.device_name
+        Task.detached {
+            let res = ffi.revokeFleetMember(spkiHex: spki)
+            await MainActor.run {
+                if res.ok {
+                    self.showToast(tr("Removed \(name) from My Fleet", "已移除自有设备「\(name)」"))
+                } else {
+                    self.showToast(tr("Remove failed: \(res.error ?? "error")", "移除失败：\(res.error ?? "未知错误")"))
+                }
                 self.refreshFromEngine()
             }
         }
@@ -1090,7 +1177,11 @@ struct NearlaneiOSRootView: View {
             set: { _ in }
         )) { offer in
             iOSGuestApprovalSheet(offer: offer) { accept in
-                coordinator.respondGuestOffer(offerId: offer.offer_id, accept: accept)
+                coordinator.respondGuestOffer(
+                    offerId: offer.offer_id,
+                    accept: accept,
+                    isPairing: offer.is_pairing_request == true
+                )
             }
             .interactiveDismissDisabled()
             .presentationDetents([.medium])
@@ -1456,35 +1547,66 @@ struct iOSSendTabView: View {
                             VStack(spacing: 0) {
                                 ForEach(Array(coordinator.discoveredPeers.enumerated()), id: \.element.id) { idx, peer in
                                     let peerName = peer.device_name ?? peer.instance_id
-                                    Button {
-                                        guard let addr = peer.preferredAddress else { return }
-                                        if !coordinator.stagedItems.isEmpty {
-                                            coordinator.sendStagedItems(to: addr, displayName: peerName, fleetSpkiHex: peer.known_spki_hash)
-                                        } else {
-                                            directFileTarget = (addr, peerName, peer.known_spki_hash)
-                                            showFileImporter = true
-                                        }
-                                    } label: {
-                                        HStack(spacing: 12) {
-                                            Image(systemName: peer.is_fleet_hint ? "checkmark.shield.fill" : "laptopcomputer")
-                                                .font(.body.weight(.semibold))
-                                                .foregroundStyle(peer.is_fleet_hint ? Color.nearlaneVermilion : Color.primary)
-                                                .frame(width: 42, height: 42)
-                                                .background(
-                                                    (peer.is_fleet_hint ? Color.nearlaneVermilion.opacity(0.14) : Color(.tertiarySystemFill)),
-                                                    in: Circle()
-                                                )
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(peerName)
-                                                    .font(.subheadline.weight(.semibold))
-                                                    .foregroundStyle(.primary)
-                                                    .lineLimit(1)
-                                                Text("\(peer.preferredAddress ?? "") · \(peer.is_fleet_hint ? tr("Fleet", "自有设备") : tr("Guest", "访客"))")
-                                                    .font(.caption.monospaced())
-                                                    .foregroundStyle(.secondary)
-                                                    .lineLimit(1)
+                                    HStack(spacing: 10) {
+                                        Button {
+                                            guard let addr = peer.preferredAddress else { return }
+                                            if !coordinator.stagedItems.isEmpty {
+                                                coordinator.sendStagedItems(to: addr, displayName: peerName, fleetSpkiHex: peer.known_spki_hash)
+                                            } else {
+                                                directFileTarget = (addr, peerName, peer.known_spki_hash)
+                                                showFileImporter = true
                                             }
-                                            Spacer()
+                                        } label: {
+                                            HStack(spacing: 12) {
+                                                Image(systemName: peer.is_fleet_hint ? "checkmark.shield.fill" : "laptopcomputer")
+                                                    .font(.body.weight(.semibold))
+                                                    .foregroundStyle(peer.is_fleet_hint ? Color.nearlaneVermilion : Color.primary)
+                                                    .frame(width: 42, height: 42)
+                                                    .background(
+                                                        (peer.is_fleet_hint ? Color.nearlaneVermilion.opacity(0.14) : Color(.tertiarySystemFill)),
+                                                        in: Circle()
+                                                    )
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    Text(peerName)
+                                                        .font(.subheadline.weight(.semibold))
+                                                        .foregroundStyle(.primary)
+                                                        .lineLimit(1)
+                                                    Text("\(peer.preferredAddress ?? "") · \(peer.is_fleet_hint ? tr("Fleet", "自有设备") : tr("Guest", "访客"))")
+                                                        .font(.caption.monospaced())
+                                                        .foregroundStyle(.secondary)
+                                                        .lineLimit(1)
+                                                }
+                                                Spacer(minLength: 4)
+                                            }
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(coordinator.isSending)
+
+                                        if !peer.is_fleet_hint, let addr = peer.preferredAddress {
+                                            Button {
+                                                coordinator.requestSasPairing(to: addr, displayName: peerName)
+                                            } label: {
+                                                Text(tr("Trust", "设为自有"))
+                                                    .font(.caption.weight(.medium))
+                                                    .foregroundStyle(Color.nearlaneVermilion)
+                                                    .padding(.horizontal, 10)
+                                                    .padding(.vertical, 7)
+                                                    .background(Color.nearlaneVermilion.opacity(0.14), in: Capsule())
+                                            }
+                                            .buttonStyle(.plain)
+                                            .disabled(coordinator.isSending)
+                                        }
+
+                                        Button {
+                                            guard let addr = peer.preferredAddress else { return }
+                                            if !coordinator.stagedItems.isEmpty {
+                                                coordinator.sendStagedItems(to: addr, displayName: peerName, fleetSpkiHex: peer.known_spki_hash)
+                                            } else {
+                                                directFileTarget = (addr, peerName, peer.known_spki_hash)
+                                                showFileImporter = true
+                                            }
+                                        } label: {
                                             if !coordinator.stagedItems.isEmpty {
                                                 Text(tr("Send", "发送"))
                                                     .font(.caption.weight(.semibold))
@@ -1501,11 +1623,11 @@ struct iOSSendTabView: View {
                                                     .background(Color(.tertiarySystemFill), in: Capsule())
                                             }
                                         }
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 12)
+                                        .buttonStyle(.plain)
+                                        .disabled(coordinator.isSending)
                                     }
-                                    .buttonStyle(.plain)
-                                    .disabled(coordinator.isSending)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 12)
 
                                     if idx < coordinator.discoveredPeers.count - 1 {
                                         Divider().padding(.leading, 68)
@@ -1601,12 +1723,34 @@ struct iOSSettingsTabView: View {
         NavigationStack {
             List {
                 Section(tr("My Fleet & Pairing", "自有设备与配对")) {
-                    HStack {
-                        Text(tr("Paired Devices", "已配对自有设备"))
-                        Spacer()
-                        Text("\(coordinator.fleetCount) · ECDSA P-256")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
+                    if coordinator.pairedDevices.isEmpty {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(tr("No Paired Devices Yet", "暂未配对其他设备"))
+                                .font(.subheadline.weight(.medium))
+                            Text(tr("Tap Trust next to any nearby guest on the Send tab for 1-tap pairing.", "在「发送」页点击访客旁的「设为自有」即可一键核对验证码配对。"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        ForEach(coordinator.pairedDevices) { member in
+                            HStack(spacing: 10) {
+                                Image(systemName: "checkmark.shield.fill")
+                                    .foregroundStyle(Color.nearlaneVermilion)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(member.device_name)
+                                        .font(.subheadline.weight(.medium))
+                                    Text("ID \(member.shortId) · \(tr("Auto-accept", "免确认直传"))")
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button(tr("Remove", "移除"), role: .destructive) {
+                                    coordinator.revokeFleetMember(member)
+                                }
+                                .font(.caption)
+                                .buttonStyle(.borderless)
+                            }
+                        }
                     }
                     Button {
                         coordinator.openPairingWindow()
@@ -1717,9 +1861,13 @@ struct iOSFloatingTransferBar: View {
 
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Image(systemName: transfer.direction == "send" ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
+                Image(systemName: transfer.direction == "pair" ? "checkmark.shield.fill" : (transfer.direction == "send" ? "arrow.up.circle.fill" : "arrow.down.circle.fill"))
                     .foregroundStyle(isFailed ? .red : (isDone ? .green : Color.nearlaneVermilion))
-                Text("\(transfer.direction == "send" ? tr("To", "发送至") : tr("From", "接收自")) \(transfer.peer_name)")
+                Text(
+                    transfer.direction == "pair"
+                        ? "\(tr("Pairing", "配对")) · \(transfer.peer_name)"
+                        : "\(transfer.direction == "send" ? tr("To", "发送至") : tr("From", "接收自")) \(transfer.peer_name)"
+                )
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
                 Spacer()
@@ -1728,7 +1876,11 @@ struct iOSFloatingTransferBar: View {
                         .font(.caption2.monospaced())
                         .foregroundStyle(Color.nearlaneVermilion)
                 } else {
-                    Text(isFailed ? tr("Failed", "失败") : (isDone ? tr("Done", "已完成") : transfer.status))
+                    Text(
+                        isFailed ? tr("Failed", "失败")
+                        : (isDone ? (transfer.direction == "pair" ? tr("Paired", "已配对") : tr("Done", "已完成"))
+                        : (transfer.status == "waiting_approval" ? tr("Waiting", "等待确认") : transfer.status))
+                    )
                         .font(.caption2.monospaced())
                         .foregroundStyle(isFailed ? .red : (isDone ? .green : .secondary))
                 }
@@ -1741,7 +1893,12 @@ struct iOSFloatingTransferBar: View {
                     .buttonStyle(.plain)
                 }
             }
-            if transfer.isActive || isDone {
+            if transfer.direction == "pair", let msg = transfer.item_names.first, !msg.isEmpty {
+                Text(msg)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(isDone ? .green : Color.nearlaneVermilion)
+                    .lineLimit(2)
+            } else if transfer.isActive || isDone {
                 ProgressView(value: pct)
                     .tint(isDone ? .green : Color.nearlaneVermilion)
             }
@@ -1768,8 +1925,9 @@ struct iOSGuestApprovalSheet: View {
     let onRespond: (Bool) -> Void
 
     var body: some View {
+        let isPairing = offer.is_pairing_request == true
         VStack(spacing: 18) {
-            Text(tr("Incoming Transfer Request", "收到传输请求"))
+            Text(isPairing ? tr("Pairing Request", "收到配对请求") : tr("Incoming Transfer Request", "收到传输请求"))
                 .font(.title3.bold())
                 .padding(.top, 8)
 
@@ -1783,15 +1941,22 @@ struct iOSGuestApprovalSheet: View {
             VStack(spacing: 6) {
                 Text(tr("From \(offer.peer_name)", "来自 \(offer.peer_name)"))
                     .font(.headline)
-                Text("\(offer.total_entries) \(tr("item(s)", "项")) · \(formatBinaryBytes(offer.total_bytes))")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                if !offer.top_level_names.isEmpty {
-                    Text(offer.top_level_names.joined(separator: "、"))
-                        .font(.caption)
+                if isPairing {
+                    Text(tr("Confirm the 6-digit code matches on both devices to pair as My Fleet (auto-accept transfers).", "请核对双方 6 位验证码一致。确认后互为「自有设备」，此后互传免弹窗自动接收。"))
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
-                        .lineLimit(3)
+                } else {
+                    Text("\(offer.total_entries) \(tr("item(s)", "项")) · \(formatBinaryBytes(offer.total_bytes))")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    if !offer.top_level_names.isEmpty {
+                        Text(offer.top_level_names.joined(separator: "、"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(3)
+                    }
                 }
             }
 
@@ -1812,7 +1977,7 @@ struct iOSGuestApprovalSheet: View {
                 Button {
                     onRespond(true)
                 } label: {
-                    Text(tr("Accept", "接受"))
+                    Text(isPairing ? tr("Confirm Pair", "确认配对") : tr("Accept", "接受"))
                         .font(.headline)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)

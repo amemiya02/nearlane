@@ -51,7 +51,8 @@ public sealed partial class MainWindow : Window
         string SasCode,
         long TotalEntries,
         long TotalBytes,
-        List<string> FileNames);
+        List<string> FileNames,
+        bool IsPairingRequest = false);
 
     private sealed record ReceivedTextInfo(
         string TransferIdHex,
@@ -725,7 +726,8 @@ public sealed partial class MainWindow : Window
                         el.TryGetProperty("sas_code", out var sas) ? sas.GetString() ?? "------" : "------",
                         el.TryGetProperty("total_entries", out var te) ? te.GetInt64() : 0,
                         el.TryGetProperty("total_bytes", out var tb) ? tb.GetInt64() : 0,
-                        names));
+                        names,
+                        el.TryGetProperty("is_pairing_request", out var ipr) && ipr.ValueKind == JsonValueKind.True));
                 }
             }
         }
@@ -740,17 +742,21 @@ public sealed partial class MainWindow : Window
             var stack = new StackPanel { Spacing = 8, Padding = new Thickness(12) };
             stack.Children.Add(new TextBlock
             {
-                Text = $"{offer.PeerName}  ·  SAS {offer.SasCode}",
+                Text = offer.IsPairingRequest
+                    ? $"[Pairing / 配对请求] {offer.PeerName}  ·  SAS {offer.SasCode}"
+                    : $"{offer.PeerName}  ·  SAS {offer.SasCode}",
                 FontWeight = FontWeights.SemiBold
             });
             stack.Children.Add(new TextBlock
             {
-                Text = $"{offer.TotalEntries} item(s) ({FormatBytes(offer.TotalBytes)}): {string.Join(", ", offer.FileNames)}",
+                Text = offer.IsPairingRequest
+                    ? "Verify the 6-digit SAS matches on both devices to pair as My Fleet (auto-accept). / 核对 6 位验证码一致后确认配对为自有设备（互传免确认）。"
+                    : $"{offer.TotalEntries} item(s) ({FormatBytes(offer.TotalBytes)}): {string.Join(", ", offer.FileNames)}",
                 TextWrapping = TextWrapping.Wrap,
                 Opacity = 0.8
             });
             var btns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            var acceptBtn = new Button { Content = "Accept / 接受" };
+            var acceptBtn = new Button { Content = offer.IsPairingRequest ? "Confirm Pair / 确认配对" : "Accept / 接受" };
             acceptBtn.Click += async (_, _) =>
             {
                 var req = WriteJsonRequest("GuestRespond", w =>
@@ -761,7 +767,11 @@ public sealed partial class MainWindow : Window
                 });
                 await Task.Run(() => NearlaneIpcNative.CallJson(req));
                 UpdatePollCadence(fast: true);
-                ShowBanner($"Accepted transfer from {offer.PeerName}. Receiving… / 已接受传输，正在接收…", InfoBarSeverity.Informational);
+                ShowBanner(
+                    offer.IsPairingRequest
+                        ? $"Paired with {offer.PeerName} as My Fleet! / 已确认与 {offer.PeerName} 配对为自有设备！"
+                        : $"Accepted transfer from {offer.PeerName}. Receiving… / 已接受传输，正在接收…",
+                    InfoBarSeverity.Success);
                 await RefreshAllAsync();
             };
             var declineBtn = new Button { Content = "Decline / 拒绝" };
@@ -849,19 +859,44 @@ public sealed partial class MainWindow : Window
 
         foreach (var peer in _peers)
         {
-            var grid = new Grid { ColumnSpacing = 10, Padding = new Thickness(12, 10, 12, 10) };
+            var grid = new Grid { ColumnSpacing = 8, Padding = new Thickness(12, 10, 12, 10) };
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             var info = new StackPanel { Spacing = 2 };
-            info.Children.Add(new TextBlock { Text = $"{peer.Name} ({(peer.IsFleet ? "My Fleet" : "Guest")})", FontWeight = FontWeights.SemiBold });
+            info.Children.Add(new TextBlock { Text = $"{peer.Name} ({(peer.IsFleet ? "My Fleet / 自有设备" : "Guest / 访客")})", FontWeight = FontWeights.SemiBold });
             info.Children.Add(new TextBlock { Text = peer.Address, FontFamily = new FontFamily("Consolas"), FontSize = 12, Opacity = 0.72 });
             grid.Children.Add(info);
 
+            if (!peer.IsFleet)
+            {
+                var trustBtn = new Button { Content = "Trust / 设为自有" };
+                trustBtn.Click += async (_, _) =>
+                {
+                    ShowBanner($"Pairing request sent to {peer.Name} — verify 6-digit SAS on peer. / 已向 {peer.Name} 发起配对，请在对方确认 6 位验证码。", InfoBarSeverity.Informational);
+                    UpdatePollCadence(fast: true);
+                    var req = WriteJsonRequest("PairRequest", w => w.WriteString("target_addr", peer.Address));
+                    var resp = await Task.Run(() => NearlaneIpcNative.CallJson(req));
+                    var err = TryExtractError(resp);
+                    if (err is not null)
+                    {
+                        ShowBanner($"Pairing failed: {err}", InfoBarSeverity.Error);
+                    }
+                    else
+                    {
+                        ShowBanner($"Paired {peer.Name} as My Fleet! / 已将 {peer.Name} 设为自有设备（互传免确认）。", InfoBarSeverity.Success);
+                    }
+                    await RefreshAllAsync();
+                };
+                Grid.SetColumn(trustBtn, 1);
+                grid.Children.Add(trustBtn);
+            }
+
             var selectBtn = new Button { Content = "Select / 选为目标" };
             selectBtn.Click += (_, _) => TargetAddrBox.Text = peer.Address;
-            Grid.SetColumn(selectBtn, 1);
+            Grid.SetColumn(selectBtn, 2);
             grid.Children.Add(selectBtn);
 
             var sendBtn = new Button { Content = _staged.Count > 0 ? $"Send ({_staged.Count})" : "Send / 发送" };
@@ -870,7 +905,7 @@ public sealed partial class MainWindow : Window
                 TargetAddrBox.Text = peer.Address;
                 await SendStagedToAsync(peer.Address, peer.SpkiHex);
             };
-            Grid.SetColumn(sendBtn, 2);
+            Grid.SetColumn(sendBtn, 3);
             grid.Children.Add(sendBtn);
 
             PeersList.Children.Add(new Border
