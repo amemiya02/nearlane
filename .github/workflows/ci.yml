@@ -67,3 +67,18 @@ jobs:
           cd platforms/macos
           xcodegen generate
           xcodebuild -project Nearlane.xcodeproj -scheme NearlaneApp -configuration Debug -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build
+
+  android-app:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14'
+      - name: Compile Android Jetpack Compose client (Release)
+        working-directory: platforms/android
+        run: gradle assembleRelease

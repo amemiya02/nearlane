@@ -24,6 +24,14 @@ private func formatBinaryBytes(_ bytes: UInt64) -> String {
     return "\(bytes) B"
 }
 
+private func formatSasCode(_ raw: String) -> String {
+    let digits = raw.filter(\.isNumber)
+    if digits.count == 6 {
+        return "\(digits.prefix(3)) \(digits.suffix(3))"
+    }
+    return raw
+}
+
 // MARK: - Rust FFI DTOs & Thread-Safe C ABI Bridge
 
 struct MobilePeerDTO: Decodable, Identifiable, Sendable {
@@ -107,6 +115,14 @@ struct MobileActionResultDTO: Decodable, Sendable {
     let committed: UInt64?
     let bytes_sent: UInt64?
     let device_name: String?
+}
+
+struct iOSReceivedFileItem: Identifiable, Sendable, Equatable {
+    var id: String { url.path }
+    let url: URL
+    let name: String
+    let bytes: UInt64
+    let modifiedAt: Date
 }
 
 /// Thread-safe Swift 6 wrapper around the embedded Rust `nearlane-ffi` QUIC mTLS 1.3 engine.
@@ -307,18 +323,6 @@ struct iOSStagedSendItem: Identifiable, Sendable, Equatable {
         }
     }
 
-    var badge: String {
-        switch kind {
-        case .file(_, let bytes): return "\(tr("File", "文件")) · \(formatBinaryBytes(bytes))"
-        case .folder(_, let count, let bytes): return "\(tr("Folder", "文件夹")) · \(count) \(tr("files", "项")) · \(formatBinaryBytes(bytes))"
-        case .media(_, let isVideo, let bytes):
-            let tag = isVideo ? tr("Video", "视频") : tr("Photo", "照片")
-            return "\(tag) · \(formatBinaryBytes(bytes))"
-        case .text(_, let isClip):
-            return isClip ? tr("Clipboard", "剪贴板") : tr("Text", "文本")
-        }
-    }
-
     var byteSize: UInt64 {
         switch kind {
         case .file(_, let b): return b
@@ -372,23 +376,24 @@ final class NearlaneMobileCoordinator: ObservableObject {
     @Published var discoveredPeers: [MobilePeerDTO] = []
     @Published var guestOffers: [MobileGuestOfferDTO] = []
     @Published var receivedTexts: [MobileReceivedTextDTO] = []
+    @Published var receivedFiles: [iOSReceivedFileItem] = []
     @Published var activeTransfers: [MobileActiveTransferDTO] = []
     @Published var fleetMembers: [FleetPeerSnapshot] = []
     @Published var pendingHandoffs: [ShareOutboxHandoff] = []
     @Published var stagedItems: [iOSStagedSendItem] = []
-    @Published var manualTargetAddr: String = ""
     @Published var pairingUri: String = ""
-    @Published var pairJoinInput: String = ""
-    @Published var statusBanner: String = ""
+    @Published var toastMessage: String?
     @Published var isImportingMedia: Bool = false
     @Published var isSending: Bool = false
     @Published var isCheckingUpdate: Bool = false
+    @Published var updateHasNewer: Bool = false
     @Published var updateMessage: String?
     @Published var updateReleaseURL: URL = URL(string: "https://github.com/amemiya02/nearlane/releases/latest")!
 
     private let ffi = NearlaneMobileFfi()
     private var browser: NWBrowser?
     private var pollTask: Task<Void, Never>?
+    private var toastTask: Task<Void, Never>?
     private var activeActivity: Activity<NearlaneTransferAttributes>?
 
     var currentVersion: String {
@@ -401,8 +406,22 @@ final class NearlaneMobileCoordinator: ObservableObject {
         return docs.appendingPathComponent("Nearlane", isDirectory: true)
     }
 
-    /// §4.2: iOS starts the embedded Rust QUIC mTLS 1.3 engine in foreground (D8) and saves
-    /// received files into `Documents/Nearlane` (visible directly in Apple Files app).
+    func showToast(_ msg: String) {
+        toastTask?.cancel()
+        withAnimation(.easeOut(duration: 0.2)) {
+            toastMessage = msg
+        }
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2.4))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.easeIn(duration: 0.2)) {
+                    self?.toastMessage = nil
+                }
+            }
+        }
+    }
+
     func startForegroundListening() {
         let fm = FileManager.default
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -421,7 +440,7 @@ final class NearlaneMobileCoordinator: ObservableObject {
                 await MainActor.run {
                     self.isListeningForeground = started
                     if !started {
-                        self.statusBanner = tr("Failed to start local QUIC engine.", "本地 QUIC 引擎启动失败。")
+                        self.showToast(tr("Failed to start local QUIC engine.", "本地 QUIC 引擎启动失败"))
                     } else {
                         self.refreshFromEngine()
                     }
@@ -432,7 +451,6 @@ final class NearlaneMobileCoordinator: ObservableObject {
             refreshFromEngine()
         }
 
-        // Trigger iOS Local Network permission prompt cleanly via NWBrowser
         if browser == nil {
             let params = NWParameters()
             params.includePeerToPeer = false
@@ -457,13 +475,17 @@ final class NearlaneMobileCoordinator: ObservableObject {
 
     func refreshFromEngine() {
         let ffi = self.ffi
+        let recvDir = self.receiveDirectoryURL
         Task.detached {
-            guard let st = ffi.status() else { return }
-            let port = st.listen_port ?? 53318
-            let ip = st.interfaces?
-                .first(where: { $0.ip.contains(".") && !$0.ip.hasPrefix("127.") })?
-                .ip ?? ""
+            let st = ffi.status()
+            let files = Self.scanReceivedFiles(in: recvDir)
             await MainActor.run {
+                self.receivedFiles = files
+                guard let st else { return }
+                let port = st.listen_port ?? 53318
+                let ip = st.interfaces?
+                    .first(where: { $0.ip.contains(".") && !$0.ip.hasPrefix("127.") })?
+                    .ip ?? ""
                 self.isListeningForeground = st.running ?? true
                 self.listenPort = port
                 self.deviceName = st.device_name ?? UIDevice.current.name
@@ -480,6 +502,28 @@ final class NearlaneMobileCoordinator: ObservableObject {
         }
     }
 
+    private nonisolated static func scanReceivedFiles(in dir: URL) -> [iOSReceivedFileItem] {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+        var out: [iOSReceivedFileItem] = []
+        for case let url as URL in enumerator {
+            let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey])
+            if vals?.isRegularFile == true {
+                out.append(iOSReceivedFileItem(
+                    url: url,
+                    name: url.lastPathComponent,
+                    bytes: UInt64(vals?.fileSize ?? 0),
+                    modifiedAt: vals?.contentModificationDate ?? .distantPast
+                ))
+            }
+        }
+        return Array(out.sorted(by: { $0.modifiedAt > $1.modifiedAt }).prefix(12))
+    }
+
     func setVisibility(_ mode: String) {
         visibilityMode = mode
         let ffi = self.ffi
@@ -494,9 +538,11 @@ final class NearlaneMobileCoordinator: ObservableObject {
         Task.detached {
             _ = ffi.respondGuest(offerId: offerId, accept: accept, block: block)
             await MainActor.run {
-                self.statusBanner = accept
-                    ? tr("Accepted incoming transfer — saving to Files/Nearlane.", "已接受传入传输，文件将保存至「文件」App 的 Nearlane 目录。")
-                    : tr("Declined incoming transfer.", "已拒绝该传入传输。")
+                self.showToast(
+                    accept
+                        ? tr("Accepted — saving to Files/Nearlane", "已接受，正在保存至「文件/Nearlane」")
+                        : tr("Declined transfer", "已拒绝该传入传输")
+                )
                 self.refreshFromEngine()
             }
         }
@@ -508,15 +554,12 @@ final class NearlaneMobileCoordinator: ObservableObject {
             let uri = ffi.pairOpen() ?? ""
             await MainActor.run {
                 self.pairingUri = uri
-                if !uri.isEmpty {
-                    self.statusBanner = tr("Pairing window open (120s).", "配对窗口已开启（120 秒有效）。")
-                }
             }
         }
     }
 
-    func joinPairingUri() {
-        let uri = pairJoinInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    func joinPairingUri(_ rawUri: String) {
+        let uri = rawUri.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !uri.isEmpty else { return }
         let ffi = self.ffi
         isSending = true
@@ -525,17 +568,15 @@ final class NearlaneMobileCoordinator: ObservableObject {
             await MainActor.run {
                 self.isSending = false
                 if res.ok {
-                    self.pairJoinInput = ""
-                    self.statusBanner = tr("Paired with \(res.device_name ?? "device").", "已与「\(res.device_name ?? "设备")」配对成功。")
+                    self.showToast(tr("Paired with \(res.device_name ?? "device")", "已配对「\(res.device_name ?? "设备")」"))
                 } else {
-                    self.statusBanner = tr("Pairing failed: \(res.error ?? "unknown")", "配对失败：\(res.error ?? "未知错误")")
+                    self.showToast(tr("Pairing failed: \(res.error ?? "unknown")", "配对失败：\(res.error ?? "未知错误")"))
                 }
                 self.refreshFromEngine()
             }
         }
     }
 
-    /// §4.2: Write atomic read-only Fleet snapshot to App Group container so Share Extension never touches redb.
     func publishReadOnlyFleetSnapshot() {
         let snap = FleetSnapshot(
             schema_version: 1,
@@ -552,7 +593,6 @@ final class NearlaneMobileCoordinator: ObservableObject {
         }
     }
 
-    /// §4.2: Absorb independent handoff / interrupted direct-send files written by Share Extension into `Outbox/`.
     func absorbShareOutbox() {
         let outbox = NearlaneAppGroup.outboxDirectoryURL()
         guard let urls = try? FileManager.default.contentsOfDirectory(at: outbox, includingPropertiesForKeys: nil) else {
@@ -576,7 +616,7 @@ final class NearlaneMobileCoordinator: ObservableObject {
         return dir
     }
 
-    func stageImportedFiles(_ urls: [URL]) {
+    func stageImportedFiles(_ urls: [URL], directTarget: (addr: String, name: String, spki: String?)? = nil) {
         let fm = FileManager.default
         let stagingRoot = stagingDirectory()
         var added = 0
@@ -594,11 +634,15 @@ final class NearlaneMobileCoordinator: ObservableObject {
                 stagedItems.append(iOSStagedSendItem(displayName: name, kind: .file(dest, bytes: size)))
                 added += 1
             } catch {
-                statusBanner = tr("Failed to import \(name): \(error.localizedDescription)", "导入「\(name)」失败：\(error.localizedDescription)")
+                showToast(tr("Failed to import \(name)", "导入「\(name)」失败"))
             }
         }
         if added > 0 {
-            statusBanner = tr("Staged \(added) file(s). Tap a device to send.", "已添加 \(added) 个文件到待发送队列，请点选设备发送。")
+            if let target = directTarget {
+                sendStagedItems(to: target.addr, displayName: target.name, fleetSpkiHex: target.spki)
+            } else {
+                showToast(tr("Added \(added) file(s)", "已添加 \(added) 个文件"))
+            }
         }
     }
 
@@ -625,17 +669,15 @@ final class NearlaneMobileCoordinator: ObservableObject {
                 }
             }
             stagedItems.append(iOSStagedSendItem(displayName: folderName, kind: .folder(destFolder, fileCount: fileCount, bytes: totalBytes)))
-            statusBanner = tr("Staged folder \(folderName) (\(fileCount) files).", "已添加文件夹「\(folderName)」（\(fileCount) 个文件）。")
+            showToast(tr("Added folder \(folderName)", "已添加文件夹「\(folderName)」"))
         } catch {
-            statusBanner = tr("Failed to import folder: \(error.localizedDescription)", "导入文件夹失败：\(error.localizedDescription)")
+            showToast(tr("Failed to import folder", "导入文件夹失败"))
         }
     }
 
     func stagePhotoPickerItems(_ items: [PhotosPickerItem]) {
         guard !items.isEmpty else { return }
         isImportingMedia = true
-        statusBanner = tr("Preparing \(items.count) media item(s)…", "正在读取 \(items.count) 项照片/视频…")
-
         Task {
             var added = 0
             for item in items {
@@ -652,12 +694,12 @@ final class NearlaneMobileCoordinator: ObservableObject {
                         added += 1
                     }
                 } catch {
-                    self.statusBanner = tr("Media import failed: \(error.localizedDescription)", "读取媒体失败：\(error.localizedDescription)")
+                    self.showToast(tr("Media import failed", "读取媒体失败"))
                 }
             }
             self.isImportingMedia = false
             if added > 0 {
-                self.statusBanner = tr("Staged \(added) photo/video item(s).", "已添加 \(added) 项照片/视频到待发送队列。")
+                self.showToast(tr("Added \(added) media item(s)", "已添加 \(added) 项照片/视频"))
             }
         }
     }
@@ -666,11 +708,9 @@ final class NearlaneMobileCoordinator: ObservableObject {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let singleLine = trimmed.replacingOccurrences(of: "\n", with: " ")
-        let preview = singleLine.count > 42 ? String(singleLine.prefix(42)) + "…" : singleLine
+        let preview = singleLine.count > 28 ? String(singleLine.prefix(28)) + "…" : singleLine
         stagedItems.append(iOSStagedSendItem(displayName: preview, kind: .text(trimmed, isClipboard: isClipboard)))
-        statusBanner = isClipboard
-            ? tr("Staged clipboard text.", "已读取剪贴板文本并加入待发送队列。")
-            : tr("Staged text snippet.", "已添加文本到待发送队列。")
+        showToast(isClipboard ? tr("Clipboard staged", "已读取剪贴板") : tr("Text staged", "已添加文本"))
     }
 
     func stageFromClipboard() {
@@ -686,10 +726,10 @@ final class NearlaneMobileCoordinator: ObservableObject {
                         kind: .media(dest, isVideo: false, bytes: UInt64(png.count))
                     )
                 )
-                statusBanner = tr("Staged clipboard image.", "已读取剪贴板图片并加入待发送队列。")
+                showToast(tr("Clipboard image staged", "已读取剪贴板图片"))
                 return
             } catch {
-                statusBanner = error.localizedDescription
+                showToast(error.localizedDescription)
                 return
             }
         }
@@ -701,7 +741,7 @@ final class NearlaneMobileCoordinator: ObservableObject {
             stageText(str, isClipboard: true)
             return
         }
-        statusBanner = tr("Clipboard is empty.", "当前剪贴板为空（支持文本、链接或图片）。")
+        showToast(tr("Clipboard is empty", "当前剪贴板为空"))
     }
 
     func removeStagedItem(_ item: iOSStagedSendItem) {
@@ -720,11 +760,29 @@ final class NearlaneMobileCoordinator: ObservableObject {
         stagedItems.removeAll()
     }
 
-    /// Send all staged items (files, folders, photos/videos, text, clipboard) over real QUIC mTLS 1.3.
+    func sendTextDirectly(to targetAddr: String, displayName: String, fleetSpkiHex: String?, text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetAddr.isEmpty, !trimmed.isEmpty else { return }
+        let ffi = self.ffi
+        isSending = true
+        Task.detached {
+            let res = ffi.sendText(targetAddr: targetAddr, fleetSpki: fleetSpkiHex, text: trimmed, isClipboard: false)
+            await MainActor.run {
+                self.isSending = false
+                if res.ok {
+                    self.showToast(tr("Text sent to \(displayName)", "文本已发送至 \(displayName)"))
+                } else {
+                    self.showToast(tr("Send failed: \(res.error ?? "error")", "发送失败：\(res.error ?? "未知错误")"))
+                }
+                self.refreshFromEngine()
+            }
+        }
+    }
+
     func sendStagedItems(to targetAddr: String, displayName: String, fleetSpkiHex: String? = nil) {
         let trimmed = targetAddr.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !stagedItems.isEmpty else {
-            statusBanner = tr("Select content and a target device first.", "请先选择要发送的内容和目标设备。")
+            showToast(tr("Select content first", "请先选择要发送的内容"))
             return
         }
         let snapshot = stagedItems
@@ -747,7 +805,6 @@ final class NearlaneMobileCoordinator: ObservableObject {
 
         let ffi = self.ffi
         isSending = true
-        statusBanner = tr("Sending \(snapshot.count) item(s) to \(displayName)…", "正在向「\(displayName)」发送 \(snapshot.count) 项…")
 
         Task.detached {
             var totalCommitted: UInt64 = 0
@@ -780,17 +837,17 @@ final class NearlaneMobileCoordinator: ObservableObject {
             await MainActor.run {
                 self.isSending = false
                 if let err = firstError {
-                    self.statusBanner = tr("Send failed: \(err)", "发送失败：\(err)")
+                    self.showToast(tr("Send failed: \(err)", "发送失败：\(err)"))
                 } else {
                     for u in stagedURLs {
                         try? FileManager.default.removeItem(at: u)
                     }
                     let sentIds = Set(snapshot.map(\.id))
                     self.stagedItems.removeAll { sentIds.contains($0.id) }
-                    self.statusBanner = tr(
-                        "Sent \(totalCommitted) item(s) (\(formatBinaryBytes(bytesSent))) to \(displayName).",
-                        "发送完成：\(totalCommitted) 项（\(formatBinaryBytes(bytesSent))）→ \(displayName)。"
-                    )
+                    self.showToast(tr(
+                        "Sent \(totalCommitted) item(s) (\(formatBinaryBytes(bytesSent)))",
+                        "已发送 \(totalCommitted) 项 (\(formatBinaryBytes(bytesSent)))"
+                    ))
                 }
                 self.refreshFromEngine()
             }
@@ -818,17 +875,17 @@ final class NearlaneMobileCoordinator: ObservableObject {
     func copyText(_ text: String, label: String? = nil) {
         UIPasteboard.general.string = text
         if let label {
-            statusBanner = tr("Copied \(label): \(text)", "已复制\(label)：\(text)")
+            showToast(tr("Copied \(label)", "已复制\(label)"))
         } else {
-            statusBanner = tr("Copied to clipboard.", "已复制到系统剪贴板。")
+            showToast(tr("Copied to clipboard", "已复制到剪贴板"))
         }
     }
 
-    /// Manual user-triggered GitHub Releases check (zero automatic background calls).
     func checkForUpdatesManual() {
         guard !isCheckingUpdate else { return }
         isCheckingUpdate = true
-        updateMessage = tr("Checking GitHub Releases…", "正在检查 GitHub 最新版本…")
+        updateHasNewer = false
+        updateMessage = tr("Checking GitHub Releases…", "正在检查最新版本…")
         let current = currentVersion
 
         Task {
@@ -850,14 +907,16 @@ final class NearlaneMobileCoordinator: ObservableObject {
                     self.updateReleaseURL = html
                 }
                 self.isCheckingUpdate = false
-                if Self.compareSemver(latest, current) > 0 {
-                    self.updateMessage = tr("New version v\(latest) available (current v\(current)).", "发现新版本 v\(latest)（当前 v\(current)）。")
+                let newer = Self.compareSemver(latest, current) > 0
+                self.updateHasNewer = newer
+                if newer {
+                    self.updateMessage = tr("New version v\(latest) available", "发现新版本 v\(latest)")
                 } else {
-                    self.updateMessage = tr("Up to date (v\(current)).", "当前已是最新版本（v\(current)）。")
+                    self.updateMessage = tr("Up to date (v\(current))", "当前已是最新版本 (v\(current))")
                 }
             } catch {
                 self.isCheckingUpdate = false
-                self.updateMessage = tr("Check failed: \(error.localizedDescription)", "检查更新失败：\(error.localizedDescription)")
+                self.updateMessage = tr("Check failed: \(error.localizedDescription)", "检查失败：\(error.localizedDescription)")
             }
         }
     }
@@ -876,7 +935,6 @@ final class NearlaneMobileCoordinator: ObservableObject {
         return 0
     }
 
-    /// §4.2 & D13 (iOS 26+): Register `BGContinuedProcessingTask` when leaving foreground during active transfer.
     func scheduleContinuedProcessingIfNeeded() {
         guard !pendingHandoffs.isEmpty || activeTransfers.contains(where: \.isActive) else { return }
         if #available(iOS 26.0, *) {
@@ -889,7 +947,6 @@ final class NearlaneMobileCoordinator: ObservableObject {
         }
     }
 
-    /// §4.2: Stream photo/video directly via `PHAssetResourceManager` without creating a full temporary copy.
     func streamPhotoAsset(_ asset: PHAsset, onChunk: @escaping @Sendable (Data) -> Void, completion: @escaping @Sendable (Error?) -> Void) {
         let resources = PHAssetResource.assetResources(for: asset)
         guard let primary = resources.first else {
@@ -901,7 +958,6 @@ final class NearlaneMobileCoordinator: ObservableObject {
         PHAssetResourceManager.default().requestData(for: primary, options: opts, dataReceivedHandler: onChunk, completionHandler: completion)
     }
 
-    /// §4.2: Live Activity MUST be started in foreground via `Activity.request` (no remote push).
     func startTransferLiveActivity(transferId: String, peerName: String, totalBytes: UInt64, totalItems: Int) {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         let attrs = NearlaneTransferAttributes(transferId: transferId, peerName: peerName, direction: "send")
@@ -920,7 +976,6 @@ final class NearlaneMobileCoordinator: ObservableObject {
         )
     }
 
-    /// §7.1: Donate `INSendMessageIntent` so frequent Fleet targets appear in iOS Share Sheet suggestions.
     func donateShareSuggestion(for member: FleetPeerSnapshot) {
         let handle = INPersonHandle(value: member.spki_hex, type: .unknown)
         let person = INPerson(personHandle: handle, nameComponents: nil, displayName: member.device_name, image: nil, contactIdentifier: nil, customIdentifier: member.spki_hex)
@@ -929,6 +984,8 @@ final class NearlaneMobileCoordinator: ObservableObject {
         interaction.donate(completion: nil)
     }
 }
+
+// MARK: - Brand Tokens & Mark
 
 private extension Color {
     static let nearlaneVermilion = Color(red: 217.0 / 255.0, green: 59.0 / 255.0, blue: 24.0 / 255.0)
@@ -967,494 +1024,265 @@ struct NearDockMark: Shape {
     }
 }
 
-struct iOSSendCategoryTile: View {
-    let icon: String
-    let title: String
+// MARK: - Root 3-Tab iOS Shell
 
-    var body: some View {
-        VStack(spacing: 6) {
-            Image(systemName: icon)
-                .font(.system(size: 20, weight: .semibold))
-                .foregroundStyle(Color.nearlaneVermilionLight)
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 14)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.nearlaneVermilionLight.opacity(0.22), lineWidth: 1)
-        )
-    }
+enum iOSMainTab: Hashable {
+    case receive, send, settings
 }
 
 struct NearlaneiOSRootView: View {
     @ObservedObject var coordinator: NearlaneMobileCoordinator
-    @State private var showFileImporter = false
-    @State private var showFolderImporter = false
-    @State private var showTextSheet = false
-    @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    @State private var selectedTab: iOSMainTab = .receive
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            TabView(selection: $selectedTab) {
+                iOSReceiveTabView(coordinator: coordinator)
+                    .tabItem {
+                        Label(tr("Receive", "接收"), systemImage: "arrow.down.circle.fill")
+                    }
+                    .badge(coordinator.receivedTexts.count + coordinator.guestOffers.count)
+                    .tag(iOSMainTab.receive)
+
+                iOSSendTabView(coordinator: coordinator)
+                    .tabItem {
+                        Label(tr("Send", "发送"), systemImage: "paperplane.fill")
+                    }
+                    .badge(coordinator.stagedItems.count)
+                    .tag(iOSMainTab.send)
+
+                iOSSettingsTabView(coordinator: coordinator)
+                    .tabItem {
+                        Label(tr("Settings", "设置"), systemImage: "slider.horizontal.3")
+                    }
+                    .badge(coordinator.updateHasNewer ? "!" : nil)
+                    .tag(iOSMainTab.settings)
+            }
+            .tint(Color.nearlaneVermilion)
+
+            // Transient Top Toast Pill
+            if let toast = coordinator.toastMessage {
+                Text(toast)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.black.opacity(0.84), in: Capsule())
+                    .shadow(radius: 8, y: 4)
+                    .padding(.top, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        // Floating Live Transfer Pill docked cleanly above Tab Bar
+        .overlay(alignment: .bottom) {
+            if let top = coordinator.activeTransfers.first {
+                iOSFloatingTransferBar(transfer: top) {
+                    coordinator.dismissTransfer(top.transfer_id_hex)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 62)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        // Global Incoming Guest 6-Digit SAS Approval Sheet (active on ANY tab!)
+        .sheet(item: Binding(
+            get: { coordinator.guestOffers.first },
+            set: { _ in }
+        )) { offer in
+            iOSGuestApprovalSheet(offer: offer) { accept in
+                coordinator.respondGuestOffer(offerId: offer.offer_id, accept: accept)
+            }
+            .interactiveDismissDisabled()
+            .presentationDetents([.medium])
+        }
+    }
+}
+
+// MARK: - Tab 1: Receive (Calm AirDrop-Like Presence Stage)
+
+struct iOSReceiveTabView: View {
+    @ObservedObject var coordinator: NearlaneMobileCoordinator
+    @State private var pulse = false
 
     var body: some View {
         NavigationStack {
-            List {
-                // Local Node Header
-                Section {
-                    HStack(spacing: 14) {
+            ScrollView {
+                VStack(spacing: 24) {
+                    // Calm Centered Hero Presence
+                    VStack(spacing: 14) {
                         ZStack {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(Color.nearlaneVermilion)
-                                .frame(width: 48, height: 48)
+                            if coordinator.isListeningForeground && coordinator.visibilityMode != "Stealth" {
+                                Circle()
+                                    .fill(Color.nearlaneVermilion.opacity(pulse ? 0.0 : 0.22))
+                                    .frame(width: 112, height: 112)
+                                    .scaleEffect(pulse ? 1.38 : 0.72)
+                                    .animation(.easeOut(duration: 2.2).repeatForever(autoreverses: false), value: pulse)
+                            }
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .fill(coordinator.visibilityMode == "Stealth" ? Color(.tertiarySystemFill) : Color.nearlaneVermilion)
+                                .frame(width: 68, height: 68)
                             NearDockMark()
-                                .fill(.white)
-                                .frame(width: 30, height: 30)
+                                .fill(coordinator.visibilityMode == "Stealth" ? Color.secondary : Color.white)
+                                .frame(width: 40, height: 40)
                         }
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(coordinator.deviceName).font(.headline)
-                                Text("UDP \(String(coordinator.listenPort))")
-                                    .font(.caption2.monospaced())
-                                    .padding(.horizontal, 6).padding(.vertical, 2)
-                                    .background(Color.nearlaneVermilionLight.opacity(0.18), in: Capsule())
-                                    .foregroundStyle(Color.nearlaneVermilionLight)
-                            }
-                            if !coordinator.localLanAddress.isEmpty {
-                                Button {
-                                    coordinator.copyText(coordinator.localLanAddress, label: tr("LAN address", "本机地址"))
-                                } label: {
-                                    Label(coordinator.localLanAddress, systemImage: "doc.on.doc")
-                                        .font(.caption.monospaced())
-                                }
-                                .buttonStyle(.plain)
-                                .foregroundStyle(.secondary)
-                            } else {
-                                Text(String(localized: "device-ios-open-required"))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        Spacer()
-                        Circle()
-                            .fill(coordinator.isListeningForeground ? Color.green : Color.orange)
-                            .frame(width: 10, height: 10)
-                    }
-                    .padding(.vertical, 4)
+                        .frame(width: 116, height: 116)
+                        .onAppear { pulse = true }
 
-                    Picker("Visibility", selection: Binding(
-                        get: { coordinator.visibilityMode },
-                        set: { coordinator.setVisibility($0) }
-                    )) {
-                        Text(String(localized: "visibility-everyone")).tag("Everyone")
-                        Text(String(localized: "visibility-fleet-only")).tag("FleetOnly")
-                        Text(String(localized: "visibility-stealth")).tag("Stealth")
-                    }
-                    .pickerStyle(.segmented)
+                        VStack(spacing: 8) {
+                            Text(coordinator.deviceName)
+                                .font(.title2.bold())
 
-                    Text(tr("Received files are saved in Files → On My iPhone → Nearlane", "接收文件自动保存至「文件」App → 我的 iPhone → Nearlane"))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-
-                if !coordinator.statusBanner.isEmpty {
-                    Section {
-                        HStack(spacing: 8) {
-                            Image(systemName: "info.circle.fill")
-                                .foregroundStyle(Color.nearlaneVermilionLight)
-                            Text(coordinator.statusBanner)
-                                .font(.footnote)
-                            Spacer()
                             Button {
-                                coordinator.statusBanner = ""
+                                if !coordinator.localLanAddress.isEmpty {
+                                    coordinator.copyText(coordinator.localLanAddress, label: tr("LAN address", "本机地址"))
+                                }
                             } label: {
-                                Image(systemName: "xmark")
-                                    .font(.caption.bold())
-                                    .foregroundStyle(.secondary)
+                                HStack(spacing: 7) {
+                                    Circle()
+                                        .fill(coordinator.isListeningForeground ? Color.green : Color.orange)
+                                        .frame(width: 8, height: 8)
+                                    Text(coordinator.localLanAddress.isEmpty ? "UDP \(String(coordinator.listenPort))" : coordinator.localLanAddress)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.primary)
+                                    if !coordinator.localLanAddress.isEmpty {
+                                        Image(systemName: "doc.on.doc")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(Color(.secondarySystemGroupedBackground), in: Capsule())
                             }
                             .buttonStyle(.plain)
                         }
-                    }
-                }
 
-                // Live Transfer Progress & Errors
-                if !coordinator.activeTransfers.isEmpty {
-                    Section(tr("Transfers", "实时传输进度")) {
-                        ForEach(coordinator.activeTransfers.prefix(4)) { t in
-                            let isFailed = t.status == "failed"
-                            let isDone = t.status == "completed"
-                            let pct = t.total_bytes > 0
-                                ? min(1.0, Double(t.bytes_transferred) / Double(t.total_bytes))
-                                : (isDone ? 1.0 : 0.0)
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    Image(systemName: t.direction == "send" ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
-                                        .foregroundStyle(isFailed ? .red : (isDone ? .green : Color.nearlaneVermilionLight))
-                                    Text("\(t.direction == "send" ? "→" : "←") \(t.peer_name)")
-                                        .font(.subheadline.weight(.semibold))
-                                    Spacer()
-                                    Text(t.status)
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
-                                    if !t.isActive {
+                        Picker("Visibility", selection: Binding(
+                            get: { coordinator.visibilityMode },
+                            set: { coordinator.setVisibility($0) }
+                        )) {
+                            Text(tr("Everyone", "所有人")).tag("Everyone")
+                            Text(tr("Fleet", "仅自有")).tag("FleetOnly")
+                            Text(tr("Stealth", "隐身")).tag("Stealth")
+                        }
+                        .pickerStyle(.segmented)
+                        .padding(.horizontal, 12)
+                    }
+                    .padding(.top, 10)
+
+                    // Received Text / Clipboard Cards
+                    if !coordinator.receivedTexts.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(tr("Received Text & Clipboard", "收到的文本与剪贴板"))
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.leading, 4)
+
+                            ForEach(coordinator.receivedTexts) { item in
+                                VStack(alignment: .leading, spacing: 10) {
+                                    HStack {
+                                        Text(item.peer_name).font(.subheadline.weight(.semibold))
+                                        Text(item.kind == "clipboard" ? tr("Clipboard", "剪贴板") : tr("Text", "文本"))
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 8).padding(.vertical, 2)
+                                            .background(Color.nearlaneVermilion.opacity(0.14), in: Capsule())
+                                            .foregroundStyle(Color.nearlaneVermilion)
+                                        Spacer()
+                                        Button(tr("Copy", "复制")) {
+                                            coordinator.copyText(item.text)
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .buttonBorderShape(.capsule)
+                                        .controlSize(.small)
                                         Button {
-                                            coordinator.dismissTransfer(t.transfer_id_hex)
+                                            coordinator.dismissReceivedText(item.transfer_id_hex)
                                         } label: {
                                             Image(systemName: "xmark")
-                                                .font(.caption)
+                                                .font(.caption.bold())
                                                 .foregroundStyle(.secondary)
                                         }
                                         .buttonStyle(.plain)
                                     }
+                                    Text(item.text)
+                                        .font(.system(.footnote, design: .monospaced))
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
                                 }
-                                if t.isActive || isDone {
-                                    ProgressView(value: pct)
-                                        .tint(isDone ? .green : Color.nearlaneVermilionLight)
-                                    HStack {
-                                        Text("\(formatBinaryBytes(t.bytes_transferred)) / \(formatBinaryBytes(t.total_bytes))")
-                                            .font(.caption2.monospaced())
-                                            .foregroundStyle(.secondary)
-                                        Spacer()
-                                        if t.speed_bytes_per_sec > 0 && t.isActive {
-                                            Text("\(formatBinaryBytes(t.speed_bytes_per_sec))/s")
-                                                .font(.caption2.monospaced())
-                                                .foregroundStyle(Color.nearlaneVermilionLight)
-                                        }
-                                    }
-                                }
-                                if let err = t.error_message, !err.isEmpty {
-                                    Text(err)
-                                        .font(.caption)
-                                        .foregroundStyle(.red)
-                                }
+                                .padding(14)
+                                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                             }
-                            .padding(.vertical, 2)
                         }
                     }
-                }
 
-                // Pending Incoming Guest Offers (6-digit SAS verification)
-                if !coordinator.guestOffers.isEmpty {
-                    Section(tr("Incoming Guest Transfers", "待确认的传入传输")) {
-                        ForEach(coordinator.guestOffers) { offer in
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack {
-                                    Text(offer.peer_name).font(.headline)
-                                    Spacer()
-                                    Text("SAS \(offer.sas_code)")
-                                        .font(.caption.monospaced().bold())
-                                        .padding(.horizontal, 8).padding(.vertical, 3)
-                                        .background(Color.nearlaneVermilionLight.opacity(0.18), in: Capsule())
-                                        .foregroundStyle(Color.nearlaneVermilionLight)
-                                }
-                                Text("\(offer.total_entries) \(tr("items", "项")) (\(formatBinaryBytes(offer.total_bytes))) · \(offer.top_level_names.joined(separator: ", "))")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                HStack(spacing: 10) {
-                                    Button(String(localized: "guest-accept")) {
-                                        coordinator.respondGuestOffer(offerId: offer.offer_id, accept: true)
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    Button(String(localized: "guest-decline")) {
-                                        coordinator.respondGuestOffer(offerId: offer.offer_id, accept: false)
-                                    }
-                                    .buttonStyle(.bordered)
-                                }
-                            }
-                            .padding(.vertical, 4)
-                        }
-                    }
-                }
-
-                // Received Text / Clipboard Inbox
-                if !coordinator.receivedTexts.isEmpty {
-                    Section(tr("Received Text & Clipboard", "收到的文本与剪贴板")) {
-                        ForEach(coordinator.receivedTexts) { item in
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack {
-                                    Text(item.peer_name).font(.subheadline.bold())
-                                    Text(item.kind == "clipboard" ? tr("Clipboard", "剪贴板") : tr("Text", "文本"))
-                                        .font(.caption2.bold())
-                                        .padding(.horizontal, 6).padding(.vertical, 2)
-                                        .background(Color.nearlaneVermilionLight.opacity(0.16), in: Capsule())
-                                        .foregroundStyle(Color.nearlaneVermilionLight)
-                                    Spacer()
-                                    Button(tr("Copy", "复制")) {
-                                        coordinator.copyText(item.text)
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.mini)
-                                    Button {
-                                        coordinator.dismissReceivedText(item.transfer_id_hex)
-                                    } label: {
-                                        Image(systemName: "xmark")
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                                Text(item.text)
-                                    .font(.system(.footnote, design: .monospaced))
-                                    .textSelection(.enabled)
-                            }
-                            .padding(.vertical, 2)
-                        }
-                    }
-                }
-
-                // 5-Category Send Selector (Files · Folder · Media · Text · Clipboard)
-                Section(tr("Select Content to Send", "选择要发送的内容")) {
-                    VStack(spacing: 10) {
-                        HStack(spacing: 10) {
-                            Button {
-                                showFileImporter = true
-                            } label: {
-                                iOSSendCategoryTile(icon: "doc.fill", title: tr("Files", "文件"))
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                showFolderImporter = true
-                            } label: {
-                                iOSSendCategoryTile(icon: "folder.fill", title: tr("Folder", "文件夹"))
-                            }
-                            .buttonStyle(.plain)
-
-                            PhotosPicker(
-                                selection: $selectedPhotoItems,
-                                maxSelectionCount: 50,
-                                matching: .any(of: [.images, .videos]),
-                                photoLibrary: .shared()
-                            ) {
-                                iOSSendCategoryTile(icon: "photo.on.rectangle.angled", title: tr("Media", "媒体"))
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        HStack(spacing: 10) {
-                            Button {
-                                showTextSheet = true
-                            } label: {
-                                iOSSendCategoryTile(icon: "text.alignleft", title: tr("Text", "文本"))
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                coordinator.stageFromClipboard()
-                            } label: {
-                                iOSSendCategoryTile(icon: "clipboard.fill", title: tr("Clipboard", "剪贴板"))
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        if coordinator.isImportingMedia || coordinator.isSending {
-                            HStack(spacing: 8) {
-                                ProgressView().controlSize(.small)
-                                Text(coordinator.isImportingMedia
-                                     ? tr("Importing selected photos & videos…", "正在读取已选照片与视频…")
-                                     : tr("Transferring over QUIC mTLS 1.3…", "正在通过 QUIC mTLS 1.3 传输…"))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .padding(.top, 2)
-                        }
-                    }
-                    .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
-                    .listRowBackground(Color.clear)
-                }
-
-                // Staged Selection Queue
-                if !coordinator.stagedItems.isEmpty {
-                    Section {
-                        ForEach(coordinator.stagedItems) { item in
-                            HStack(spacing: 10) {
-                                Image(systemName: item.iconName)
-                                    .foregroundStyle(Color.nearlaneVermilionLight)
-                                    .frame(width: 22)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.displayName)
-                                        .font(.subheadline.weight(.medium))
-                                        .lineLimit(1)
-                                    Text(item.badge)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Button {
-                                    coordinator.removeStagedItem(item)
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-
-                        HStack(spacing: 10) {
-                            TextField(
-                                tr("Direct IP:Port (e.g. 192.168.40.214:53318)", "直连目标 IP:端口（如 192.168.40.214:53318）"),
-                                text: $coordinator.manualTargetAddr
-                            )
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            Button(tr("Send", "发送")) {
-                                let target = coordinator.manualTargetAddr.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if !target.isEmpty {
-                                    coordinator.sendStagedItems(to: target, displayName: target)
-                                }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(coordinator.manualTargetAddr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || coordinator.isSending)
-                        }
-                    } header: {
-                        HStack {
-                            Text(tr("Selection (\(coordinator.stagedItems.count))", "待发送队列（\(coordinator.stagedItems.count) 项）"))
-                            Spacer()
-                            Button(tr("Clear", "清空")) {
-                                coordinator.clearStagedItems()
-                            }
-                            .font(.caption)
-                        }
-                    }
-                }
-
-                // Nearby Discovered Devices (real Rust mDNS)
-                Section(tr("Nearby Devices (LAN)", "附近发现的设备（局域网）")) {
-                    if coordinator.discoveredPeers.isEmpty {
-                        Label(String(localized: "doctor-no-peers"), systemImage: "wifi")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(coordinator.discoveredPeers) { peer in
+                    // Recently Received Files (Single Grouped Card)
+                    if !coordinator.receivedFiles.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
                             HStack {
-                                Image(systemName: peer.is_fleet_hint ? "checkmark.shield.fill" : "laptopcomputer")
-                                    .foregroundStyle(Color.nearlaneVermilionLight)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(peer.device_name ?? peer.instance_id).font(.body.weight(.medium))
-                                    Text(peer.preferredAddress ?? "")
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                }
+                                Text(tr("Recently Received", "最近接收"))
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.secondary)
                                 Spacer()
-                                if let addr = peer.preferredAddress, !coordinator.stagedItems.isEmpty {
-                                    Button(tr("Send (\(coordinator.stagedItems.count))", "发送（\(coordinator.stagedItems.count)）")) {
-                                        coordinator.manualTargetAddr = addr
-                                        coordinator.sendStagedItems(
-                                            to: addr,
-                                            displayName: peer.device_name ?? addr,
-                                            fleetSpkiHex: peer.known_spki_hash
-                                        )
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.small)
-                                    .disabled(coordinator.isSending)
-                                } else {
-                                    Button(tr("Select", "选为目标")) {
-                                        if let addr = peer.preferredAddress {
-                                            coordinator.manualTargetAddr = addr
-                                            coordinator.statusBanner = tr("Selected \(peer.device_name ?? addr)", "已选定目标：\(peer.device_name ?? addr)")
+                                Text(tr("Saved in Files → Nearlane", "保存于「文件」→ Nearlane"))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 4)
+
+                            VStack(spacing: 0) {
+                                ForEach(Array(coordinator.receivedFiles.enumerated()), id: \.element.id) { idx, file in
+                                    HStack(spacing: 12) {
+                                        Image(systemName: "doc.fill")
+                                            .foregroundStyle(Color.nearlaneVermilion)
+                                            .frame(width: 34, height: 34)
+                                            .background(Color.nearlaneVermilion.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(file.name)
+                                                .font(.subheadline.weight(.medium))
+                                                .lineLimit(1)
+                                            Text(formatBinaryBytes(file.bytes))
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        ShareLink(item: file.url) {
+                                            Image(systemName: "square.and.arrow.up")
+                                                .font(.subheadline)
+                                                .foregroundStyle(.secondary)
                                         }
                                     }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 11)
+
+                                    if idx < coordinator.receivedFiles.count - 1 {
+                                        Divider().padding(.leading, 60)
+                                    }
                                 }
                             }
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                         }
-                    }
-                }
-
-                // Fleet Pairing (Open 120s + Join URI)
-                Section(String(localized: "mode-fleet")) {
-                    Label {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("ECDSA P-256 · TLS 1.3 mTLS · \(coordinator.fleetCount)")
-                                .font(.subheadline.weight(.medium))
-                            Text(String(localized: "device-key-hardware"))
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                    } icon: {
-                        Image(systemName: "lock.shield.fill").foregroundStyle(Color.nearlaneVermilionLight)
-                    }
-
-                    HStack {
-                        Button(tr("Open 120s Pairing", "生成配对链接")) {
-                            coordinator.openPairingWindow()
-                        }
-                        .buttonStyle(.bordered)
-                        if !coordinator.pairingUri.isEmpty {
-                            Button(tr("Copy URI", "复制链接")) {
-                                coordinator.copyText(coordinator.pairingUri, label: tr("pairing URI", "配对链接"))
-                            }
-                            .buttonStyle(.borderedProminent)
-                        }
-                    }
-
-                    if !coordinator.pairingUri.isEmpty {
-                        Text(coordinator.pairingUri)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                    }
-
-                    HStack {
-                        TextField(tr("Paste nearlane://pair?... URI", "粘贴对方 nearlane://pair?... 链接"), text: $coordinator.pairJoinInput)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        Button(tr("Join", "加入")) {
-                            coordinator.joinPairingUri()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!coordinator.pairJoinInput.trimmingCharacters(in: .whitespaces).hasPrefix("nearlane://") || coordinator.isSending)
-                    }
-                }
-
-                Section(String(localized: "doctor-title")) {
-                    Button {
-                        if let url = URL(string: UIApplication.openSettingsURLString) {
-                            UIApplication.shared.open(url)
-                        }
-                    } label: {
-                        Label(String(localized: "doctor-action-open-permission"), systemImage: "stethoscope")
-                    }
-                }
-
-                Section(tr("Updates", "版本更新")) {
-                    HStack {
-                        Text(tr("Current Version", "当前版本"))
-                        Spacer()
-                        Text("v\(coordinator.currentVersion)")
-                            .font(.callout.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
-                    Button {
-                        coordinator.checkForUpdatesManual()
-                    } label: {
-                        HStack {
-                            Label(
-                                coordinator.isCheckingUpdate ? tr("Checking…", "正在检查…") : String(localized: "action-check-updates"),
-                                systemImage: "arrow.down.circle"
+                    } else if coordinator.receivedTexts.isEmpty {
+                        VStack(spacing: 6) {
+                            Text(
+                                coordinator.visibilityMode == "Stealth"
+                                    ? tr("Stealth mode enabled — hidden from nearby devices", "隐身模式已开启，附近设备无法发现本机")
+                                    : tr("Keep this screen open to receive from nearby devices", "保持此页面打开，即可接收局域网内的文件与文本")
                             )
-                            Spacer()
-                            if coordinator.isCheckingUpdate {
-                                ProgressView().controlSize(.small)
-                            }
-                        }
-                    }
-                    .disabled(coordinator.isCheckingUpdate)
-
-                    if let msg = coordinator.updateMessage {
-                        Text(msg)
-                            .font(.caption)
+                            .font(.subheadline)
                             .foregroundStyle(.secondary)
-                    }
-
-                    Button {
-                        UIApplication.shared.open(coordinator.updateReleaseURL)
-                    } label: {
-                        Label(tr("Open GitHub Releases", "打开 GitHub Releases"), systemImage: "safari")
+                            .multilineTextAlignment(.center)
+                            Text(tr("Files save automatically to Files → On My iPhone → Nearlane", "文件会自动保存至「文件」→ 我的 iPhone → Nearlane"))
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                                .multilineTextAlignment(.center)
+                        }
+                        .padding(.top, 12)
                     }
                 }
+                .padding(.horizontal, 20)
+                .padding(.bottom, coordinator.activeTransfers.isEmpty ? 28 : 108)
             }
-            .navigationTitle(String(localized: "app-name"))
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle(tr("Receive", "接收"))
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -1465,21 +1293,258 @@ struct NearlaneiOSRootView: View {
                 }
             }
         }
-        .tint(Color.nearlaneVermilionLight)
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.item],
-            allowsMultipleSelection: true
-        ) { result in
-            if case .success(let urls) = result {
-                coordinator.stageImportedFiles(urls)
+    }
+}
+
+// MARK: - Tab 2: Send (5-Category Bento + Horizontal Queue + Nearby Peers)
+
+struct iOSSendTabView: View {
+    @ObservedObject var coordinator: NearlaneMobileCoordinator
+    @State private var showFileImporter = false
+    @State private var showFolderImporter = false
+    @State private var showTextSheet = false
+    @State private var showManualIpSheet = false
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    @State private var directFileTarget: (addr: String, name: String, spki: String?)?
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    // 1. Clean 5-Category Bento Grid
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(tr("Select Content", "选择内容"))
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 4)
+
+                        HStack(spacing: 10) {
+                            Button {
+                                directFileTarget = nil
+                                showFileImporter = true
+                            } label: {
+                                iOSBentoTile(icon: "doc.fill", title: tr("Files", "文件"))
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                showFolderImporter = true
+                            } label: {
+                                iOSBentoTile(icon: "folder.fill", title: tr("Folder", "文件夹"))
+                            }
+                            .buttonStyle(.plain)
+
+                            PhotosPicker(
+                                selection: $selectedPhotoItems,
+                                maxSelectionCount: 50,
+                                matching: .any(of: [.images, .videos]),
+                                photoLibrary: .shared()
+                            ) {
+                                iOSBentoTile(icon: "photo.on.rectangle.angled", title: tr("Media", "媒体"))
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        HStack(spacing: 10) {
+                            Button {
+                                showTextSheet = true
+                            } label: {
+                                iOSBentoTile(icon: "text.alignleft", title: tr("Text", "文本"))
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                coordinator.stageFromClipboard()
+                            } label: {
+                                iOSBentoTile(icon: "clipboard.fill", title: tr("Clipboard", "剪贴板"))
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if coordinator.isImportingMedia {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text(tr("Importing photos & videos…", "正在读取照片与视频…"))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.leading, 4)
+                        }
+                    }
+
+                    // 2. Compact Horizontal Staged Selection Strip
+                    if !coordinator.stagedItems.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text(tr("Selected (\(coordinator.stagedItems.count)) · Tap a device below", "已选 \(coordinator.stagedItems.count) 项 · 点下方设备发送"))
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(Color.nearlaneVermilion)
+                                Spacer()
+                                Button(tr("Clear", "清空")) {
+                                    coordinator.clearStagedItems()
+                                }
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 4)
+
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(coordinator.stagedItems) { item in
+                                        HStack(spacing: 6) {
+                                            Image(systemName: item.iconName)
+                                                .font(.caption)
+                                                .foregroundStyle(Color.nearlaneVermilion)
+                                            Text(item.displayName)
+                                                .font(.caption.weight(.medium))
+                                                .lineLimit(1)
+                                                .frame(maxWidth: 140, alignment: .leading)
+                                            Button {
+                                                coordinator.removeStagedItem(item)
+                                            } label: {
+                                                Image(systemName: "xmark.circle.fill")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 8)
+                                        .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Nearby Discovered Devices
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text(tr("Nearby Devices", "附近设备"))
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(tr("\(coordinator.discoveredPeers.count) online", "\(coordinator.discoveredPeers.count) 台在线"))
+                                .font(.caption)
+                                .foregroundStyle(coordinator.discoveredPeers.isEmpty ? Color.secondary : Color.green)
+                        }
+                        .padding(.horizontal, 4)
+
+                        if coordinator.discoveredPeers.isEmpty {
+                            VStack(spacing: 10) {
+                                Image(systemName: "wifi")
+                                    .font(.title2)
+                                    .foregroundStyle(.secondary)
+                                Text(tr("No nearby devices found", "暂未发现附近设备"))
+                                    .font(.subheadline.weight(.semibold))
+                                Text(tr("Ensure both devices are on the same Wi-Fi, or tap Manual IP above.", "请确保双方连接同一 Wi-Fi，或点击右上角「手动 IP」直连。"))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                                Button(tr("Rescan", "重新扫描")) {
+                                    coordinator.refreshFromEngine()
+                                }
+                                .buttonStyle(.bordered)
+                                .buttonBorderShape(.capsule)
+                                .controlSize(.small)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 26)
+                            .padding(.horizontal, 20)
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        } else {
+                            VStack(spacing: 0) {
+                                ForEach(Array(coordinator.discoveredPeers.enumerated()), id: \.element.id) { idx, peer in
+                                    let peerName = peer.device_name ?? peer.instance_id
+                                    Button {
+                                        guard let addr = peer.preferredAddress else { return }
+                                        if !coordinator.stagedItems.isEmpty {
+                                            coordinator.sendStagedItems(to: addr, displayName: peerName, fleetSpkiHex: peer.known_spki_hash)
+                                        } else {
+                                            directFileTarget = (addr, peerName, peer.known_spki_hash)
+                                            showFileImporter = true
+                                        }
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            Image(systemName: peer.is_fleet_hint ? "checkmark.shield.fill" : "laptopcomputer")
+                                                .font(.body.weight(.semibold))
+                                                .foregroundStyle(peer.is_fleet_hint ? Color.nearlaneVermilion : Color.primary)
+                                                .frame(width: 42, height: 42)
+                                                .background(
+                                                    (peer.is_fleet_hint ? Color.nearlaneVermilion.opacity(0.14) : Color(.tertiarySystemFill)),
+                                                    in: Circle()
+                                                )
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(peerName)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                Text("\(peer.preferredAddress ?? "") · \(peer.is_fleet_hint ? tr("Fleet", "自有设备") : tr("Guest", "访客"))")
+                                                    .font(.caption.monospaced())
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
+                                            }
+                                            Spacer()
+                                            if !coordinator.stagedItems.isEmpty {
+                                                Text(tr("Send", "发送"))
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(.white)
+                                                    .padding(.horizontal, 14)
+                                                    .padding(.vertical, 7)
+                                                    .background(Color.nearlaneVermilion, in: Capsule())
+                                            } else {
+                                                Text(tr("Files", "发文件"))
+                                                    .font(.caption.weight(.medium))
+                                                    .foregroundStyle(.primary)
+                                                    .padding(.horizontal, 12)
+                                                    .padding(.vertical, 7)
+                                                    .background(Color(.tertiarySystemFill), in: Capsule())
+                                            }
+                                        }
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 12)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(coordinator.isSending)
+
+                                    if idx < coordinator.discoveredPeers.count - 1 {
+                                        Divider().padding(.leading, 68)
+                                    }
+                                }
+                            }
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        }
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
+                .padding(.bottom, coordinator.activeTransfers.isEmpty ? 28 : 108)
+            }
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle(tr("Send", "发送"))
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        showManualIpSheet = true
+                    } label: {
+                        Label(tr("Manual IP", "手动 IP"), systemImage: "number.square")
+                    }
+                    Button {
+                        coordinator.refreshFromEngine()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
             }
         }
-        .fileImporter(
-            isPresented: $showFolderImporter,
-            allowedContentTypes: [.folder],
-            allowsMultipleSelection: false
-        ) { result in
+        .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            let target = directFileTarget
+            directFileTarget = nil
+            if case .success(let urls) = result {
+                coordinator.stageImportedFiles(urls, directTarget: target)
+            }
+        }
+        .fileImporter(isPresented: $showFolderImporter, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
             if case .success(let urls) = result, let folderURL = urls.first {
                 coordinator.stageImportedFolder(folderURL)
             }
@@ -1492,6 +1557,272 @@ struct NearlaneiOSRootView: View {
         .sheet(isPresented: $showTextSheet) {
             iOSTextComposerSheet(coordinator: coordinator, isPresented: $showTextSheet)
         }
+        .sheet(isPresented: $showManualIpSheet) {
+            iOSManualIpSheet(coordinator: coordinator, isPresented: $showManualIpSheet) { addr in
+                if !coordinator.stagedItems.isEmpty {
+                    coordinator.sendStagedItems(to: addr, displayName: addr)
+                } else {
+                    directFileTarget = (addr, addr, nil)
+                    showFileImporter = true
+                }
+            }
+        }
+    }
+}
+
+struct iOSBentoTile: View {
+    let icon: String
+    let title: String
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundStyle(Color.nearlaneVermilion)
+            Text(title)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 80)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+}
+
+// MARK: - Tab 3: Settings (Clean Grouped Inset Form)
+
+struct iOSSettingsTabView: View {
+    @ObservedObject var coordinator: NearlaneMobileCoordinator
+    @State private var showPairOpenSheet = false
+    @State private var showPairJoinSheet = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section(tr("My Fleet & Pairing", "自有设备与配对")) {
+                    HStack {
+                        Text(tr("Paired Devices", "已配对自有设备"))
+                        Spacer()
+                        Text("\(coordinator.fleetCount) · ECDSA P-256")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    Button {
+                        coordinator.openPairingWindow()
+                        showPairOpenSheet = true
+                    } label: {
+                        Label(tr("Open 120s Pairing URI", "生成配对链接（120s）"), systemImage: "qrcode")
+                    }
+                    Button {
+                        showPairJoinSheet = true
+                    } label: {
+                        Label(tr("Join Existing Fleet", "加入已有配对"), systemImage: "link.badge.plus")
+                    }
+                }
+
+                Section(tr("Storage & Network", "存储与网络")) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(tr("Receive Location", "接收目录"))
+                        Text(tr("Files → On My iPhone → Nearlane", "「文件」App → 我的 iPhone → Nearlane"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Text(tr("Transport", "传输通道"))
+                        Spacer()
+                        Text("QUIC mTLS 1.3 · UDP \(String(coordinator.listenPort))")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    Button {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    } label: {
+                        Label(tr("Local Network Permissions", "局域网权限设置"), systemImage: "network")
+                    }
+                }
+
+                Section(tr("About & Updates", "关于与更新")) {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color.nearlaneVermilion)
+                                .frame(width: 40, height: 40)
+                            NearDockMark()
+                                .fill(.white)
+                                .frame(width: 24, height: 24)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Nearlane").font(.headline)
+                            Text("v\(coordinator.currentVersion) · \(tr("Zero-account offline LAN transfer", "零账号离线近场直传"))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+
+                    Button {
+                        coordinator.checkForUpdatesManual()
+                    } label: {
+                        HStack {
+                            Label(
+                                coordinator.isCheckingUpdate ? tr("Checking…", "正在检查…") : tr("Check for Updates", "检查更新"),
+                                systemImage: "arrow.down.circle"
+                            )
+                            Spacer()
+                            if coordinator.isCheckingUpdate {
+                                ProgressView().controlSize(.small)
+                            } else if let msg = coordinator.updateMessage {
+                                Text(msg)
+                                    .font(.caption)
+                                    .foregroundStyle(coordinator.updateHasNewer ? Color.nearlaneVermilion : .secondary)
+                            }
+                        }
+                    }
+                    .disabled(coordinator.isCheckingUpdate)
+
+                    Button {
+                        UIApplication.shared.open(coordinator.updateReleaseURL)
+                    } label: {
+                        Label(tr("Open GitHub Releases", "打开 GitHub Releases"), systemImage: "safari")
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle(tr("Settings", "设置"))
+        }
+        .sheet(isPresented: $showPairOpenSheet) {
+            iOSPairOpenSheet(coordinator: coordinator, isPresented: $showPairOpenSheet)
+        }
+        .sheet(isPresented: $showPairJoinSheet) {
+            iOSPairJoinSheet(coordinator: coordinator, isPresented: $showPairJoinSheet)
+        }
+    }
+}
+
+// MARK: - Global Overlays & Focused Sheets
+
+struct iOSFloatingTransferBar: View {
+    let transfer: MobileActiveTransferDTO
+    let onDismiss: () -> Void
+
+    var body: some View {
+        let isFailed = transfer.status == "failed"
+        let isDone = transfer.status == "completed"
+        let pct = transfer.total_bytes > 0
+            ? min(1.0, Double(transfer.bytes_transferred) / Double(transfer.total_bytes))
+            : (isDone ? 1.0 : 0.0)
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: transfer.direction == "send" ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
+                    .foregroundStyle(isFailed ? .red : (isDone ? .green : Color.nearlaneVermilion))
+                Text("\(transfer.direction == "send" ? tr("To", "发送至") : tr("From", "接收自")) \(transfer.peer_name)")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Spacer()
+                if transfer.speed_bytes_per_sec > 0 && transfer.isActive {
+                    Text("\(formatBinaryBytes(transfer.speed_bytes_per_sec))/s")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(Color.nearlaneVermilion)
+                } else {
+                    Text(isFailed ? tr("Failed", "失败") : (isDone ? tr("Done", "已完成") : transfer.status))
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(isFailed ? .red : (isDone ? .green : .secondary))
+                }
+                if !transfer.isActive {
+                    Button(action: onDismiss) {
+                        Image(systemName: "xmark")
+                            .font(.caption2.bold())
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            if transfer.isActive || isDone {
+                ProgressView(value: pct)
+                    .tint(isDone ? .green : Color.nearlaneVermilion)
+            }
+            if let err = transfer.error_message, !err.isEmpty {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder((isFailed ? Color.red : Color.nearlaneVermilion).opacity(0.28), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+    }
+}
+
+struct iOSGuestApprovalSheet: View {
+    let offer: MobileGuestOfferDTO
+    let onRespond: (Bool) -> Void
+
+    var body: some View {
+        VStack(spacing: 18) {
+            Text(tr("Incoming Transfer Request", "收到传输请求"))
+                .font(.title3.bold())
+                .padding(.top, 8)
+
+            Text("SAS  \(formatSasCode(offer.sas_code))")
+                .font(.title3.monospaced().bold())
+                .foregroundStyle(Color.nearlaneVermilion)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 8)
+                .background(Color.nearlaneVermilion.opacity(0.14), in: Capsule())
+
+            VStack(spacing: 6) {
+                Text(tr("From \(offer.peer_name)", "来自 \(offer.peer_name)"))
+                    .font(.headline)
+                Text("\(offer.total_entries) \(tr("item(s)", "项")) · \(formatBinaryBytes(offer.total_bytes))")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                if !offer.top_level_names.isEmpty {
+                    Text(offer.top_level_names.joined(separator: "、"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(3)
+                }
+            }
+
+            Spacer()
+
+            HStack(spacing: 12) {
+                Button {
+                    onRespond(false)
+                } label: {
+                    Text(tr("Decline", "拒绝"))
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+
+                Button {
+                    onRespond(true)
+                } label: {
+                    Text(tr("Accept", "接受"))
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .tint(Color.nearlaneVermilion)
+            }
+        }
+        .padding(24)
     }
 }
 
@@ -1505,9 +1836,9 @@ struct iOSTextComposerSheet: View {
             VStack(alignment: .leading, spacing: 12) {
                 TextEditor(text: $draft)
                     .font(.body)
-                    .padding(8)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
-                    .frame(minHeight: 180)
+                    .padding(10)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+                    .frame(minHeight: 160)
 
                 HStack {
                     Button {
@@ -1515,10 +1846,22 @@ struct iOSTextComposerSheet: View {
                             draft = str
                         }
                     } label: {
-                        Label(tr("Paste Clipboard", "粘贴剪贴板"), systemImage: "doc.on.clipboard")
+                        Label(tr("Paste", "粘贴剪贴板"), systemImage: "doc.on.clipboard")
                     }
                     .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.small)
                     Spacer()
+                    if let first = coordinator.discoveredPeers.first, let addr = first.preferredAddress {
+                        Button(tr("Send to \(first.device_name ?? "Peer")", "发给 \(first.device_name ?? "设备")")) {
+                            coordinator.sendTextDirectly(to: addr, displayName: first.device_name ?? addr, fleetSpkiHex: first.known_spki_hash, text: draft)
+                            isPresented = false
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.small)
+                        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || coordinator.isSending)
+                    }
                 }
                 Spacer()
             }
@@ -1527,12 +1870,10 @@ struct iOSTextComposerSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(tr("Cancel", "取消")) {
-                        isPresented = false
-                    }
+                    Button(tr("Cancel", "取消")) { isPresented = false }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(tr("Add", "添加到队列")) {
+                    Button(tr("Stage", "加入队列")) {
                         coordinator.stageText(draft, isClipboard: false)
                         isPresented = false
                     }
@@ -1541,5 +1882,116 @@ struct iOSTextComposerSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+}
+
+struct iOSManualIpSheet: View {
+    @ObservedObject var coordinator: NearlaneMobileCoordinator
+    @Binding var isPresented: Bool
+    let onConfirm: (String) -> Void
+    @State private var addr: String = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(tr("Target Device Address", "目标设备地址")) {
+                    TextField("192.168.40.214:53318", text: $addr)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.body.monospaced())
+                }
+            }
+            .navigationTitle(tr("Manual IP", "手动输入 IP"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(tr("Cancel", "取消")) { isPresented = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(coordinator.stagedItems.isEmpty ? tr("Pick Files", "选文件发") : tr("Send", "发送")) {
+                        let clean = addr.trimmingCharacters(in: .whitespacesAndNewlines)
+                        isPresented = false
+                        onConfirm(clean)
+                    }
+                    .disabled(!addr.contains(":"))
+                }
+            }
+        }
+        .presentationDetents([.height(220)])
+    }
+}
+
+struct iOSPairOpenSheet: View {
+    @ObservedObject var coordinator: NearlaneMobileCoordinator
+    @Binding var isPresented: Bool
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(tr("Paste this URI on another Nearlane device within 120 seconds to pair into My Fleet:", "请在 120 秒内将下方链接粘贴到另一台 Nearlane 设备中完成配对："))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Text(coordinator.pairingUri.isEmpty ? tr("Generating…", "正在生成…") : coordinator.pairingUri)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                Button {
+                    coordinator.copyText(coordinator.pairingUri, label: tr("pairing URI", "配对链接"))
+                } label: {
+                    Label(tr("Copy Pairing URI", "复制配对链接"), systemImage: "doc.on.doc")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .disabled(coordinator.pairingUri.isEmpty)
+                Spacer()
+            }
+            .padding()
+            .navigationTitle(tr("Pairing URI", "生成配对链接"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(tr("Done", "完成")) { isPresented = false }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+}
+
+struct iOSPairJoinSheet: View {
+    @ObservedObject var coordinator: NearlaneMobileCoordinator
+    @Binding var isPresented: Bool
+    @State private var uriInput: String = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(tr("Pairing URI", "对方配对链接")) {
+                    TextField("nearlane://pair?...", text: $uriInput)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.footnote.monospaced())
+                }
+            }
+            .navigationTitle(tr("Join Fleet", "加入配对"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(tr("Cancel", "取消")) { isPresented = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(tr("Join", "加入")) {
+                        coordinator.joinPairingUri(uriInput)
+                        isPresented = false
+                    }
+                    .disabled(!uriInput.trimmingCharacters(in: .whitespaces).hasPrefix("nearlane://") || coordinator.isSending)
+                }
+            }
+        }
+        .presentationDetents([.height(230)])
     }
 }

@@ -9,17 +9,27 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.webkit.MimeTypeMap
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -40,9 +51,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import android.webkit.MimeTypeMap
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import org.json.JSONArray
@@ -51,15 +64,59 @@ import java.io.File
 import java.util.UUID
 import java.util.concurrent.Executors
 
-private val SignalVermilion = Color(0xFFD93B18)
-private val SignalVermilionLight = Color(0xFFF05432)
-private val CarbonSurface = Color(0xFF14161A)
-private val CarbonCard = Color(0xFF1C1F25)
-private val CarbonTile = Color(0xFF232730)
-private val OnlineGreen = Color(0xFF22C55E)
+// MARK: - Brand Palette Tokens (Near Dock Light & Dark)
 
-enum class SendCategoryIcon {
-    FILE, FOLDER, MEDIA, TEXT, CLIPBOARD
+private data class NearlanePalette(
+    val background: Color,
+    val surface: Color,
+    val surfaceElevated: Color,
+    val accent: Color,
+    val accentSoft: Color,
+    val textPrimary: Color,
+    val textSecondary: Color,
+    val divider: Color,
+    val online: Color,
+    val danger: Color,
+    val dangerSoft: Color
+)
+
+private val LightPalette = NearlanePalette(
+    background = Color(0xFFF6F5F0),      // Warm Porcelain
+    surface = Color(0xFFFFFFFF),         // Pure White
+    surfaceElevated = Color(0xFFECEAE3), // Warm Stone
+    accent = Color(0xFFD93B18),          // Signal Vermilion
+    accentSoft = Color(0x1AD93B18),
+    textPrimary = Color(0xFF14161A),     // Carbon Ink
+    textSecondary = Color(0xFF636973),
+    divider = Color(0xFFE5E3DC),
+    online = Color(0xFF16A34A),
+    danger = Color(0xFFDC2626),
+    dangerSoft = Color(0x1ADC2626)
+)
+
+private val DarkPalette = NearlanePalette(
+    background = Color(0xFF111317),      // Deep Carbon
+    surface = Color(0xFF1A1D24),
+    surfaceElevated = Color(0xFF242934),
+    accent = Color(0xFFF05432),          // Vermilion Light
+    accentSoft = Color(0x26F05432),
+    textPrimary = Color(0xFFF3F4F6),
+    textSecondary = Color(0xFF949BA6),
+    divider = Color(0xFF282D38),
+    online = Color(0xFF22C55E),
+    danger = Color(0xFFEF4444),
+    dangerSoft = Color(0x28EF4444)
+)
+
+private val LocalNearlanePalette = staticCompositionLocalOf { DarkPalette }
+
+enum class MobileTab { RECEIVE, SEND, SETTINGS }
+
+enum class SendCategoryIcon { FILE, FOLDER, MEDIA, TEXT, CLIPBOARD }
+
+private enum class SmallIconKind {
+    TAB_RECEIVE, TAB_SEND, TAB_SETTINGS,
+    LAPTOP, SHIELD, COPY, REFRESH, KEYPAD, CLOSE, SHARE, OPEN, CHEVRON, WIFI
 }
 
 sealed class AndroidStagedPayload {
@@ -80,6 +137,7 @@ data class AndroidStagedEntry(
 class MainActivity : ComponentActivity() {
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val stagedEntries = mutableStateListOf<AndroidStagedEntry>()
+    private val requestedTab = mutableStateOf(MobileTab.RECEIVE)
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -89,119 +147,146 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         extractSharedUris(intent)
         requestRuntimePermissionsIfNeeded()
         ensureServiceStarted()
 
         setContent {
-            val scheme = darkColorScheme(
-                primary = SignalVermilionLight,
-                onPrimary = Color.White,
-                background = CarbonSurface,
-                surface = CarbonCard,
-                onBackground = Color(0xFFF3F4F6),
-                onSurface = Color(0xFFF3F4F6)
-            )
-            MaterialTheme(colorScheme = scheme) {
-                NearlaneAndroidApp(
-                    stagedEntries = stagedEntries,
-                    onStageFiles = { uris -> stageFileUris(uris, isMedia = false) },
-                    onStageMedia = { uris -> stageFileUris(uris, isMedia = true) },
-                    onStageFolder = { treeUri -> stageFolderUri(treeUri) },
-                    onStageText = { text, isClipboard -> stageText(text, isClipboard) },
-                    onRemoveStaged = { id -> stagedEntries.removeAll { it.id == id } },
-                    onClearStaged = { stagedEntries.clear() },
-                    onSendStaged = { targetAddr, spkiHex ->
-                        sendStagedBatchAsync(targetAddr, spkiHex)
-                    },
-                    onSendTextDirect = { targetAddr, spkiHex, text, isClipboard ->
-                        sendTextAsync(targetAddr, spkiHex, text, isClipboard)
-                    },
-                    onDismissReceivedText = { transferIdHex ->
-                        ioExecutor.execute {
-                            val h = NearlaneRuntime.nativeHandle
-                            if (h != 0L) {
-                                NearlaneFfiBridge.nativeDismissText(h, transferIdHex)
-                                NearlaneRuntime.refreshAndSyncReceived(applicationContext)
-                            }
-                        }
-                    },
-                    onDismissTransfer = { transferIdHex ->
-                        ioExecutor.execute {
-                            val h = NearlaneRuntime.nativeHandle
-                            if (h != 0L) {
-                                NearlaneFfiBridge.nativeDismissTransfer(h, transferIdHex)
-                                NearlaneRuntime.refreshAndSyncReceived(applicationContext)
-                            }
-                        }
-                    },
-                    onOpenReceivedFile = { filePath ->
-                        openOrShareReceivedFile(filePath, shareOnly = false)
-                    },
-                    onShareReceivedFile = { filePath ->
-                        openOrShareReceivedFile(filePath, shareOnly = true)
-                    },
-                    onSetVisibility = { mode ->
-                        ioExecutor.execute {
-                            val h = NearlaneRuntime.nativeHandle
-                            if (h != 0L) {
-                                NearlaneFfiBridge.nativeSetVisibility(h, mode)
-                                NearlaneRuntime.refreshFromEngine()
-                            }
-                        }
-                    },
-                    onRespondGuest = { offerId, accept, block ->
-                        ioExecutor.execute {
-                            val h = NearlaneRuntime.nativeHandle
-                            if (h != 0L) {
-                                NearlaneFfiBridge.nativeGuestRespond(h, offerId, accept, block)
-                                NearlaneRuntime.refreshFromEngine()
-                            }
-                        }
-                    },
-                    onOpenPairing = {
-                        ioExecutor.execute {
-                            val h = NearlaneRuntime.nativeHandle
-                            if (h != 0L) {
-                                val uri = NearlaneFfiBridge.nativePairOpen(h)
-                                NearlaneRuntime.setPairingUri(uri)
-                                NearlaneRuntime.setBanner("配对窗口已开启（120 秒有效）")
-                            }
-                        }
-                    },
-                    onJoinPairing = { uri ->
-                        ioExecutor.execute {
-                            val h = NearlaneRuntime.nativeHandle
-                            if (h != 0L) {
-                                NearlaneRuntime.setBusy(true)
-                                val res = NearlaneFfiBridge.nativePairJoin(h, uri, null)
-                                val obj = runCatching { JSONObject(res) }.getOrDefault(JSONObject())
-                                NearlaneRuntime.setBusy(false)
-                                if (obj.optBoolean("ok", false)) {
-                                    NearlaneRuntime.setBanner("已配对：${obj.optString("device_name")}")
-                                } else {
-                                    NearlaneRuntime.setBanner("配对失败：${obj.optString("error", res)}")
-                                }
-                                NearlaneRuntime.refreshFromEngine()
-                            }
-                        }
-                    },
-                    onRefresh = {
-                        ensureServiceStarted()
-                        ioExecutor.execute { NearlaneRuntime.refreshAndSyncReceived(applicationContext) }
-                    },
-                    onCheckUpdates = {
-                        val ver = runCatching {
-                            packageManager.getPackageInfo(packageName, 0).versionName ?: "0.1.1"
-                        }.getOrDefault("0.1.1")
-                        ioExecutor.execute { NearlaneRuntime.checkForUpdatesManual(ver) }
-                    },
-                    onOpenUrl = { url ->
-                        runCatching {
-                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                        }
-                    }
+            val dark = isSystemInDarkTheme()
+            val palette = if (dark) DarkPalette else LightPalette
+            val scheme = if (dark) {
+                darkColorScheme(
+                    primary = palette.accent,
+                    onPrimary = Color.White,
+                    background = palette.background,
+                    surface = palette.surface,
+                    surfaceVariant = palette.surfaceElevated,
+                    onBackground = palette.textPrimary,
+                    onSurface = palette.textPrimary,
+                    onSurfaceVariant = palette.textSecondary,
+                    outline = palette.divider
                 )
+            } else {
+                lightColorScheme(
+                    primary = palette.accent,
+                    onPrimary = Color.White,
+                    background = palette.background,
+                    surface = palette.surface,
+                    surfaceVariant = palette.surfaceElevated,
+                    onBackground = palette.textPrimary,
+                    onSurface = palette.textPrimary,
+                    onSurfaceVariant = palette.textSecondary,
+                    outline = palette.divider
+                )
+            }
+
+            CompositionLocalProvider(LocalNearlanePalette provides palette) {
+                MaterialTheme(colorScheme = scheme) {
+                    NearlaneAndroidApp(
+                        selectedTab = requestedTab.value,
+                        onSelectTab = { requestedTab.value = it },
+                        stagedEntries = stagedEntries,
+                        onStageFiles = { uris -> stageFileUris(uris, isMedia = false) },
+                        onStageMedia = { uris -> stageFileUris(uris, isMedia = true) },
+                        onStageFolder = { treeUri -> stageFolderUri(treeUri) },
+                        onStageText = { text, isClipboard -> stageText(text, isClipboard) },
+                        onRemoveStaged = { id -> stagedEntries.removeAll { it.id == id } },
+                        onClearStaged = { stagedEntries.clear() },
+                        onSendStaged = { targetAddr, spkiHex ->
+                            sendStagedBatchAsync(targetAddr, spkiHex)
+                        },
+                        onSendFilesDirect = { targetAddr, spkiHex, uris ->
+                            sendDirectUrisAsync(targetAddr, spkiHex, uris)
+                        },
+                        onSendTextDirect = { targetAddr, spkiHex, text, isClipboard ->
+                            sendTextAsync(targetAddr, spkiHex, text, isClipboard)
+                        },
+                        onDismissReceivedText = { transferIdHex ->
+                            ioExecutor.execute {
+                                val h = NearlaneRuntime.nativeHandle
+                                if (h != 0L) {
+                                    NearlaneFfiBridge.nativeDismissText(h, transferIdHex)
+                                    NearlaneRuntime.refreshAndSyncReceived(applicationContext)
+                                }
+                            }
+                        },
+                        onDismissTransfer = { transferIdHex ->
+                            ioExecutor.execute {
+                                val h = NearlaneRuntime.nativeHandle
+                                if (h != 0L) {
+                                    NearlaneFfiBridge.nativeDismissTransfer(h, transferIdHex)
+                                    NearlaneRuntime.refreshAndSyncReceived(applicationContext)
+                                }
+                            }
+                        },
+                        onOpenReceivedFile = { filePath ->
+                            openOrShareReceivedFile(filePath, shareOnly = false)
+                        },
+                        onShareReceivedFile = { filePath ->
+                            openOrShareReceivedFile(filePath, shareOnly = true)
+                        },
+                        onSetVisibility = { mode ->
+                            ioExecutor.execute {
+                                val h = NearlaneRuntime.nativeHandle
+                                if (h != 0L) {
+                                    NearlaneFfiBridge.nativeSetVisibility(h, mode)
+                                    NearlaneRuntime.refreshAndSyncReceived(applicationContext)
+                                }
+                            }
+                        },
+                        onRespondGuest = { offerId, accept, block ->
+                            ioExecutor.execute {
+                                val h = NearlaneRuntime.nativeHandle
+                                if (h != 0L) {
+                                    NearlaneFfiBridge.nativeGuestRespond(h, offerId, accept, block)
+                                    NearlaneRuntime.refreshAndSyncReceived(applicationContext)
+                                }
+                            }
+                        },
+                        onOpenPairing = {
+                            ioExecutor.execute {
+                                val h = NearlaneRuntime.nativeHandle
+                                if (h != 0L) {
+                                    val uri = NearlaneFfiBridge.nativePairOpen(h)
+                                    NearlaneRuntime.setPairingUri(uri)
+                                }
+                            }
+                        },
+                        onJoinPairing = { uri ->
+                            ioExecutor.execute {
+                                val h = NearlaneRuntime.nativeHandle
+                                if (h != 0L) {
+                                    NearlaneRuntime.setBusy(true)
+                                    val res = NearlaneFfiBridge.nativePairJoin(h, uri, null)
+                                    val obj = runCatching { JSONObject(res) }.getOrDefault(JSONObject())
+                                    NearlaneRuntime.setBusy(false)
+                                    if (obj.optBoolean("ok", false)) {
+                                        NearlaneRuntime.setBanner("已配对：${obj.optString("device_name")}")
+                                    } else {
+                                        NearlaneRuntime.setBanner("配对失败：${obj.optString("error", res)}")
+                                    }
+                                    NearlaneRuntime.refreshAndSyncReceived(applicationContext)
+                                }
+                            }
+                        },
+                        onRefresh = {
+                            ensureServiceStarted()
+                            ioExecutor.execute { NearlaneRuntime.refreshAndSyncReceived(applicationContext) }
+                        },
+                        onCheckUpdates = {
+                            val ver = runCatching {
+                                packageManager.getPackageInfo(packageName, 0).versionName ?: "0.1.1"
+                            }.getOrDefault("0.1.1")
+                            ioExecutor.execute { NearlaneRuntime.checkForUpdatesManual(ver) }
+                        },
+                        onOpenUrl = { url ->
+                            runCatching {
+                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            }
+                        }
+                    )
+                }
             }
         }
     }
@@ -226,7 +311,7 @@ class MainActivity : ComponentActivity() {
             added++
         }
         if (added > 0) {
-            NearlaneRuntime.setBanner("已添加 $added 项到待发送队列，请点击下方设备发送")
+            NearlaneRuntime.setBanner("已加入 $added 项，点选下方设备发送")
         }
     }
 
@@ -240,14 +325,14 @@ class MainActivity : ComponentActivity() {
                 payload = AndroidStagedPayload.FolderTree(treeUri)
             )
         )
-        NearlaneRuntime.setBanner("已添加文件夹「$name」到待发送队列（将保留完整目录结构）")
+        NearlaneRuntime.setBanner("已添加文件夹「$name」")
     }
 
     private fun stageText(text: String, isClipboard: Boolean) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
         val oneLine = trimmed.replace('\n', ' ')
-        val preview = if (oneLine.length > 42) oneLine.take(42) + "…" else oneLine
+        val preview = if (oneLine.length > 32) oneLine.take(32) + "…" else oneLine
         stagedEntries.add(
             AndroidStagedEntry(
                 label = preview,
@@ -256,7 +341,7 @@ class MainActivity : ComponentActivity() {
                 payload = AndroidStagedPayload.TextSnippet(trimmed, isClipboard)
             )
         )
-        NearlaneRuntime.setBanner(if (isClipboard) "已读取剪贴板并加入待发送队列" else "文本已加入待发送队列")
+        NearlaneRuntime.setBanner(if (isClipboard) "已读取剪贴板，点选设备发送" else "已添加文本，点选设备发送")
     }
 
     private fun extractSharedUris(intent: Intent?) {
@@ -266,11 +351,14 @@ class MainActivity : ComponentActivity() {
                 @Suppress("DEPRECATION")
                 val uri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
                 if (uri != null) {
-                    stageFileUris(listOf(uri), isMedia = intent.type?.startsWith("image/") == true || intent.type?.startsWith("video/") == true)
+                    val isMedia = intent.type?.startsWith("image/") == true || intent.type?.startsWith("video/") == true
+                    stageFileUris(listOf(uri), isMedia = isMedia)
+                    requestedTab.value = MobileTab.SEND
                 } else {
                     val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
                     if (!sharedText.isNullOrBlank()) {
                         stageText(sharedText, isClipboard = false)
+                        requestedTab.value = MobileTab.SEND
                     }
                 }
             }
@@ -278,7 +366,9 @@ class MainActivity : ComponentActivity() {
                 @Suppress("DEPRECATION")
                 val uris = intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
                 if (!uris.isNullOrEmpty()) {
-                    stageFileUris(uris, isMedia = intent.type?.startsWith("image/") == true || intent.type?.startsWith("video/") == true)
+                    val isMedia = intent.type?.startsWith("image/") == true || intent.type?.startsWith("video/") == true
+                    stageFileUris(uris, isMedia = isMedia)
+                    requestedTab.value = MobileTab.SEND
                 }
             }
         }
@@ -308,6 +398,40 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun sendDirectUrisAsync(targetAddr: String, spkiHex: String?, uris: List<Uri>) {
+        if (targetAddr.isBlank() || uris.isEmpty()) return
+        ioExecutor.execute {
+            val h = NearlaneRuntime.nativeHandle
+            if (h == 0L) {
+                NearlaneRuntime.setBanner("本地引擎启动中，请稍候")
+                return@execute
+            }
+            NearlaneRuntime.setBusy(true)
+            var tempDir: File? = null
+            try {
+                val (dir, paths) = NearlaneRuntime.stageUrisToTempPaths(this, uris, emptyList())
+                tempDir = dir
+                if (paths.isNotEmpty()) {
+                    val raw = NearlaneFfiBridge.nativeSendFiles(h, targetAddr.trim(), spkiHex, JSONArray(paths).toString())
+                    val obj = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+                    if (obj.optBoolean("ok", false)) {
+                        val committed = obj.optLong("committed", paths.size.toLong())
+                        val bytes = obj.optLong("bytes_sent", 0L)
+                        NearlaneRuntime.setBanner("发送成功：$committed 项 (${formatBytes(bytes)})")
+                    } else {
+                        NearlaneRuntime.setBanner("发送失败：${obj.optString("error", raw)}")
+                    }
+                }
+            } catch (e: Exception) {
+                NearlaneRuntime.setBanner("发送异常：${e.message}")
+            } finally {
+                tempDir?.deleteRecursively()
+                NearlaneRuntime.setBusy(false)
+                NearlaneRuntime.refreshAndSyncReceived(applicationContext)
+            }
+        }
+    }
+
     private fun sendStagedBatchAsync(targetAddr: String, spkiHex: String?) {
         val snapshot = stagedEntries.toList()
         if (targetAddr.isBlank() || snapshot.isEmpty()) return
@@ -316,11 +440,10 @@ class MainActivity : ComponentActivity() {
         ioExecutor.execute {
             val h = NearlaneRuntime.nativeHandle
             if (h == 0L) {
-                NearlaneRuntime.setBanner("本地引擎尚未就绪，请稍后重试")
+                NearlaneRuntime.setBanner("本地引擎启动中，请稍候")
                 return@execute
             }
             NearlaneRuntime.setBusy(true)
-            NearlaneRuntime.setBanner("正在向 $targetAddr 发送 ${snapshot.size} 个项目…")
 
             val fileUris = mutableListOf<Uri>()
             val folderTrees = mutableListOf<Uri>()
@@ -334,7 +457,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            var tempDir: java.io.File? = null
+            var tempDir: File? = null
             var totalCommitted = 0L
             var totalBytes = 0L
             var errorMsg: String? = null
@@ -344,8 +467,7 @@ class MainActivity : ComponentActivity() {
                     val (dir, paths) = NearlaneRuntime.stageUrisToTempPaths(this, fileUris, folderTrees)
                     tempDir = dir
                     if (paths.isNotEmpty()) {
-                        val jsonPaths = JSONArray(paths).toString()
-                        val raw = NearlaneFfiBridge.nativeSendFiles(h, targetAddr.trim(), spkiHex, jsonPaths)
+                        val raw = NearlaneFfiBridge.nativeSendFiles(h, targetAddr.trim(), spkiHex, JSONArray(paths).toString())
                         val obj = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
                         if (obj.optBoolean("ok", false)) {
                             totalCommitted += obj.optLong("committed", paths.size.toLong())
@@ -372,7 +494,7 @@ class MainActivity : ComponentActivity() {
 
                 if (errorMsg == null) {
                     runOnUiThread { stagedEntries.removeAll { it.id in sentIds } }
-                    NearlaneRuntime.setBanner("发送成功：$totalCommitted 项 (${formatBytes(totalBytes)})")
+                    NearlaneRuntime.setBanner("已发送 $totalCommitted 项 (${formatBytes(totalBytes)})")
                 } else {
                     NearlaneRuntime.setBanner("发送失败：$errorMsg")
                 }
@@ -381,7 +503,7 @@ class MainActivity : ComponentActivity() {
             } finally {
                 tempDir?.deleteRecursively()
                 NearlaneRuntime.setBusy(false)
-                NearlaneRuntime.refreshFromEngine()
+                NearlaneRuntime.refreshAndSyncReceived(applicationContext)
             }
         }
     }
@@ -396,9 +518,9 @@ class MainActivity : ComponentActivity() {
             val obj = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
             NearlaneRuntime.setBusy(false)
             if (obj.optBoolean("ok", false)) {
-                NearlaneRuntime.setBanner(if (isClipboard) "剪贴板已发送至 $targetAddr" else "文本已发送至 $targetAddr")
+                NearlaneRuntime.setBanner(if (isClipboard) "剪贴板已发送" else "文本已发送")
             } else {
-                NearlaneRuntime.setBanner("文本发送失败：${obj.optString("error", raw)}")
+                NearlaneRuntime.setBanner("发送失败：${obj.optString("error", raw)}")
             }
         }
     }
@@ -429,7 +551,7 @@ class MainActivity : ComponentActivity() {
         runCatching {
             startActivity(Intent.createChooser(intent, file.name))
         }.onFailure {
-            NearlaneRuntime.setBanner("未找到可打开此文件的应用，文件已同步至系统「下载/Nearlane」")
+            NearlaneRuntime.setBanner("未找到可打开此文件的应用，已同步至「下载/Nearlane」")
         }
     }
 
@@ -449,25 +571,68 @@ private fun formatBytes(bytes: Long): String {
     }
 }
 
+private fun formatSasCode(raw: String): String {
+    val clean = raw.filter { it.isDigit() }
+    return if (clean.length == 6) "${clean.substring(0, 3)} ${clean.substring(3)}" else raw
+}
+
+// MARK: - Canonical Near Dock Geometric Mark & Custom Minimalist Icons
+
 @Composable
-private fun CategoryVectorIcon(kind: SendCategoryIcon, tint: Color, modifier: Modifier = Modifier) {
-    Canvas(modifier = modifier.size(22.dp)) {
+private fun NearDockLogoMark(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val s = minOf(size.width, size.height) / 256f
+        val ox = (size.width - 256f * s) / 2f
+        val oy = (size.height - 256f * s) / 2f
+        fun px(x: Float) = ox + x * s
+        fun py(y: Float) = oy + y * s
+        fun arcRect(cx: Float, cy: Float, r: Float) = Rect(
+            left = px(cx - r), top = py(cy - r),
+            right = px(cx + r), bottom = py(cy + r)
+        )
+        val path = Path().apply {
+            moveTo(px(46f), py(124f))
+            lineTo(px(98f), py(124f))
+            arcTo(arcRect(98f, 98f, 26f), 90f, -90f, false)
+            lineTo(px(124f), py(46f))
+            arcTo(arcRect(144f, 46f, 20f), 180f, 90f, false)
+            lineTo(px(210f), py(26f))
+            arcTo(arcRect(210f, 46f, 20f), 270f, 90f, false)
+            lineTo(px(230f), py(112f))
+            arcTo(arcRect(210f, 112f, 20f), 0f, 90f, false)
+            lineTo(px(158f), py(132f))
+            arcTo(arcRect(158f, 158f, 26f), 270f, -90f, false)
+            lineTo(px(132f), py(210f))
+            arcTo(arcRect(112f, 210f, 20f), 0f, 90f, false)
+            lineTo(px(46f), py(230f))
+            arcTo(arcRect(46f, 210f, 20f), 90f, 90f, false)
+            lineTo(px(26f), py(144f))
+            arcTo(arcRect(46f, 144f, 20f), 180f, 90f, false)
+            close()
+        }
+        drawPath(path, color = tint)
+    }
+}
+
+@Composable
+private fun CategoryVectorIcon(kind: SendCategoryIcon, tint: Color, sizeDp: Dp = 24.dp) {
+    Canvas(modifier = Modifier.size(sizeDp)) {
         val w = size.width
         val h = size.height
-        val stroke = Stroke(width = w * 0.095f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val stroke = Stroke(width = w * 0.088f, cap = StrokeCap.Round, join = StrokeJoin.Round)
         when (kind) {
             SendCategoryIcon.FILE -> {
                 val p = Path().apply {
                     moveTo(w * 0.22f, h * 0.12f)
-                    lineTo(w * 0.60f, h * 0.12f)
-                    lineTo(w * 0.80f, h * 0.32f)
-                    lineTo(w * 0.80f, h * 0.88f)
+                    lineTo(w * 0.58f, h * 0.12f)
+                    lineTo(w * 0.78f, h * 0.32f)
+                    lineTo(w * 0.78f, h * 0.88f)
                     lineTo(w * 0.22f, h * 0.88f)
                     close()
                 }
                 drawPath(p, color = tint, style = stroke)
-                drawLine(tint, Offset(w * 0.60f, h * 0.12f), Offset(w * 0.60f, h * 0.32f), strokeWidth = stroke.width, cap = StrokeCap.Round)
-                drawLine(tint, Offset(w * 0.60f, h * 0.32f), Offset(w * 0.80f, h * 0.32f), strokeWidth = stroke.width, cap = StrokeCap.Round)
+                drawLine(tint, Offset(w * 0.58f, h * 0.12f), Offset(w * 0.58f, h * 0.32f), stroke.width, StrokeCap.Round)
+                drawLine(tint, Offset(w * 0.58f, h * 0.32f), Offset(w * 0.78f, h * 0.32f), stroke.width, StrokeCap.Round)
             }
             SendCategoryIcon.FOLDER -> {
                 val p = Path().apply {
@@ -486,10 +651,10 @@ private fun CategoryVectorIcon(kind: SendCategoryIcon, tint: Color, modifier: Mo
                     color = tint,
                     topLeft = Offset(w * 0.12f, h * 0.18f),
                     size = Size(w * 0.76f, h * 0.64f),
-                    cornerRadius = CornerRadius(w * 0.10f, w * 0.10f),
+                    cornerRadius = CornerRadius(w * 0.12f, w * 0.12f),
                     style = stroke
                 )
-                drawCircle(color = tint, radius = w * 0.08f, center = Offset(w * 0.34f, h * 0.38f))
+                drawCircle(color = tint, radius = w * 0.075f, center = Offset(w * 0.34f, h * 0.38f))
                 val m = Path().apply {
                     moveTo(w * 0.18f, h * 0.74f)
                     lineTo(w * 0.44f, h * 0.52f)
@@ -500,16 +665,16 @@ private fun CategoryVectorIcon(kind: SendCategoryIcon, tint: Color, modifier: Mo
                 drawPath(m, color = tint, style = stroke)
             }
             SendCategoryIcon.TEXT -> {
-                drawLine(tint, Offset(w * 0.16f, h * 0.28f), Offset(w * 0.84f, h * 0.28f), strokeWidth = stroke.width, cap = StrokeCap.Round)
-                drawLine(tint, Offset(w * 0.16f, h * 0.50f), Offset(w * 0.84f, h * 0.50f), strokeWidth = stroke.width, cap = StrokeCap.Round)
-                drawLine(tint, Offset(w * 0.16f, h * 0.72f), Offset(w * 0.58f, h * 0.72f), strokeWidth = stroke.width, cap = StrokeCap.Round)
+                drawLine(tint, Offset(w * 0.16f, h * 0.28f), Offset(w * 0.84f, h * 0.28f), stroke.width, StrokeCap.Round)
+                drawLine(tint, Offset(w * 0.16f, h * 0.50f), Offset(w * 0.84f, h * 0.50f), stroke.width, StrokeCap.Round)
+                drawLine(tint, Offset(w * 0.16f, h * 0.72f), Offset(w * 0.56f, h * 0.72f), stroke.width, StrokeCap.Round)
             }
             SendCategoryIcon.CLIPBOARD -> {
                 drawRoundRect(
                     color = tint,
                     topLeft = Offset(w * 0.20f, h * 0.22f),
                     size = Size(w * 0.60f, h * 0.68f),
-                    cornerRadius = CornerRadius(w * 0.08f, w * 0.08f),
+                    cornerRadius = CornerRadius(w * 0.09f, w * 0.09f),
                     style = stroke
                 )
                 drawRoundRect(
@@ -525,47 +690,148 @@ private fun CategoryVectorIcon(kind: SendCategoryIcon, tint: Color, modifier: Mo
 }
 
 @Composable
-private fun CategorySendTile(
-    icon: SendCategoryIcon,
-    label: String,
-    enabled: Boolean,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
-) {
-    Surface(
-        modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .clickable(enabled = enabled, onClick = onClick),
-        color = CarbonTile,
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, SignalVermilionLight.copy(alpha = if (enabled) 0.26f else 0.10f))
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 14.dp, horizontal = 6.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(7.dp)
-        ) {
-            CategoryVectorIcon(
-                kind = icon,
-                tint = if (enabled) SignalVermilionLight else Color(0xFF6B7280)
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.SemiBold,
-                color = if (enabled) Color(0xFFF3F4F6) else Color(0xFF6B7280),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+private fun SmallVectorIcon(kind: SmallIconKind, tint: Color, sizeDp: Dp = 20.dp) {
+    Canvas(modifier = Modifier.size(sizeDp)) {
+        val w = size.width
+        val h = size.height
+        val stroke = Stroke(width = w * 0.092f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        when (kind) {
+            SmallIconKind.TAB_RECEIVE -> {
+                drawLine(tint, Offset(w * 0.5f, h * 0.16f), Offset(w * 0.5f, h * 0.64f), stroke.width, StrokeCap.Round)
+                val arrow = Path().apply {
+                    moveTo(w * 0.30f, h * 0.46f)
+                    lineTo(w * 0.50f, h * 0.66f)
+                    lineTo(w * 0.70f, h * 0.46f)
+                }
+                drawPath(arrow, tint, style = stroke)
+                val tray = Path().apply {
+                    moveTo(w * 0.16f, h * 0.64f)
+                    lineTo(w * 0.16f, h * 0.82f)
+                    lineTo(w * 0.84f, h * 0.82f)
+                    lineTo(w * 0.84f, h * 0.64f)
+                }
+                drawPath(tray, tint, style = stroke)
+            }
+            SmallIconKind.TAB_SEND -> {
+                val p = Path().apply {
+                    moveTo(w * 0.14f, h * 0.46f)
+                    lineTo(w * 0.86f, h * 0.16f)
+                    lineTo(w * 0.58f, h * 0.86f)
+                    lineTo(w * 0.46f, h * 0.54f)
+                    close()
+                }
+                drawPath(p, tint, style = stroke)
+            }
+            SmallIconKind.TAB_SETTINGS -> {
+                drawLine(tint, Offset(w * 0.16f, h * 0.28f), Offset(w * 0.84f, h * 0.28f), stroke.width, StrokeCap.Round)
+                drawCircle(tint, w * 0.10f, Offset(w * 0.36f, h * 0.28f))
+                drawLine(tint, Offset(w * 0.16f, h * 0.52f), Offset(w * 0.84f, h * 0.52f), stroke.width, StrokeCap.Round)
+                drawCircle(tint, w * 0.10f, Offset(w * 0.66f, h * 0.52f))
+                drawLine(tint, Offset(w * 0.16f, h * 0.76f), Offset(w * 0.84f, h * 0.76f), stroke.width, StrokeCap.Round)
+                drawCircle(tint, w * 0.10f, Offset(w * 0.42f, h * 0.76f))
+            }
+            SmallIconKind.LAPTOP -> {
+                drawRoundRect(tint, Offset(w * 0.18f, h * 0.20f), Size(w * 0.64f, h * 0.46f), CornerRadius(w * 0.07f), style = stroke)
+                drawLine(tint, Offset(w * 0.10f, h * 0.76f), Offset(w * 0.90f, h * 0.76f), stroke.width, StrokeCap.Round)
+            }
+            SmallIconKind.SHIELD -> {
+                val p = Path().apply {
+                    moveTo(w * 0.50f, h * 0.14f)
+                    lineTo(w * 0.82f, h * 0.26f)
+                    lineTo(w * 0.82f, h * 0.54f)
+                    quadraticTo(w * 0.82f, h * 0.76f, w * 0.50f, h * 0.88f)
+                    quadraticTo(w * 0.18f, h * 0.76f, w * 0.18f, h * 0.54f)
+                    lineTo(w * 0.18f, h * 0.26f)
+                    close()
+                }
+                drawPath(p, tint, style = stroke)
+            }
+            SmallIconKind.COPY -> {
+                drawRoundRect(tint, Offset(w * 0.34f, h * 0.30f), Size(w * 0.48f, h * 0.54f), CornerRadius(w * 0.08f), style = stroke)
+                val back = Path().apply {
+                    moveTo(w * 0.66f, h * 0.30f)
+                    lineTo(w * 0.66f, h * 0.16f)
+                    lineTo(w * 0.20f, h * 0.16f)
+                    lineTo(w * 0.20f, h * 0.68f)
+                    lineTo(w * 0.34f, h * 0.68f)
+                }
+                drawPath(back, tint, style = stroke)
+            }
+            SmallIconKind.REFRESH -> {
+                drawArc(tint, startAngle = 35f, sweepAngle = 290f, useCenter = false, topLeft = Offset(w * 0.18f, h * 0.18f), size = Size(w * 0.64f, h * 0.64f), style = stroke)
+                val tip = Path().apply {
+                    moveTo(w * 0.72f, h * 0.14f)
+                    lineTo(w * 0.84f, h * 0.30f)
+                    lineTo(w * 0.64f, h * 0.32f)
+                }
+                drawPath(tip, tint, style = stroke)
+            }
+            SmallIconKind.KEYPAD -> {
+                drawRoundRect(tint, Offset(w * 0.14f, h * 0.22f), Size(w * 0.72f, h * 0.56f), CornerRadius(w * 0.10f), style = stroke)
+                drawLine(tint, Offset(w * 0.30f, h * 0.44f), Offset(w * 0.70f, h * 0.44f), stroke.width, StrokeCap.Round)
+                drawLine(tint, Offset(w * 0.30f, h * 0.60f), Offset(w * 0.54f, h * 0.60f), stroke.width, StrokeCap.Round)
+            }
+            SmallIconKind.CLOSE -> {
+                drawLine(tint, Offset(w * 0.24f, h * 0.24f), Offset(w * 0.76f, h * 0.76f), stroke.width, StrokeCap.Round)
+                drawLine(tint, Offset(w * 0.76f, h * 0.24f), Offset(w * 0.24f, h * 0.76f), stroke.width, StrokeCap.Round)
+            }
+            SmallIconKind.SHARE -> {
+                drawLine(tint, Offset(w * 0.5f, h * 0.62f), Offset(w * 0.5f, h * 0.18f), stroke.width, StrokeCap.Round)
+                val up = Path().apply {
+                    moveTo(w * 0.32f, h * 0.36f)
+                    lineTo(w * 0.50f, h * 0.18f)
+                    lineTo(w * 0.68f, h * 0.36f)
+                }
+                drawPath(up, tint, style = stroke)
+                val box = Path().apply {
+                    moveTo(w * 0.20f, h * 0.52f)
+                    lineTo(w * 0.20f, h * 0.82f)
+                    lineTo(w * 0.80f, h * 0.82f)
+                    lineTo(w * 0.80f, h * 0.52f)
+                }
+                drawPath(box, tint, style = stroke)
+            }
+            SmallIconKind.OPEN -> {
+                val p = Path().apply {
+                    moveTo(w * 0.54f, h * 0.20f)
+                    lineTo(w * 0.80f, h * 0.20f)
+                    lineTo(w * 0.80f, h * 0.46f)
+                }
+                drawPath(p, tint, style = stroke)
+                drawLine(tint, Offset(w * 0.44f, h * 0.56f), Offset(w * 0.78f, h * 0.22f), stroke.width, StrokeCap.Round)
+                val box = Path().apply {
+                    moveTo(w * 0.44f, h * 0.24f)
+                    lineTo(w * 0.20f, h * 0.24f)
+                    lineTo(w * 0.20f, h * 0.80f)
+                    lineTo(w * 0.76f, h * 0.80f)
+                    lineTo(w * 0.76f, h * 0.56f)
+                }
+                drawPath(box, tint, style = stroke)
+            }
+            SmallIconKind.CHEVRON -> {
+                val p = Path().apply {
+                    moveTo(w * 0.36f, h * 0.24f)
+                    lineTo(w * 0.64f, h * 0.50f)
+                    lineTo(w * 0.36f, h * 0.76f)
+                }
+                drawPath(p, tint, style = stroke)
+            }
+            SmallIconKind.WIFI -> {
+                drawArc(tint, 225f, 90f, false, Offset(w * 0.14f, h * 0.26f), Size(w * 0.72f, h * 0.72f), style = stroke)
+                drawArc(tint, 225f, 90f, false, Offset(w * 0.28f, h * 0.42f), Size(w * 0.44f, h * 0.44f), style = stroke)
+                drawCircle(tint, w * 0.06f, Offset(w * 0.50f, h * 0.74f))
+            }
         }
     }
 }
 
+// MARK: - Root 3-Tab Mobile Shell
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NearlaneAndroidApp(
+    selectedTab: MobileTab,
+    onSelectTab: (MobileTab) -> Unit,
     stagedEntries: List<AndroidStagedEntry>,
     onStageFiles: (List<Uri>) -> Unit,
     onStageMedia: (List<Uri>) -> Unit,
@@ -574,6 +840,7 @@ fun NearlaneAndroidApp(
     onRemoveStaged: (String) -> Unit,
     onClearStaged: () -> Unit,
     onSendStaged: (String, String?) -> Unit,
+    onSendFilesDirect: (String, String?, List<Uri>) -> Unit,
     onSendTextDirect: (String, String?, String, Boolean) -> Unit,
     onDismissReceivedText: (String) -> Unit,
     onDismissTransfer: (String) -> Unit,
@@ -588,737 +855,816 @@ fun NearlaneAndroidApp(
     onOpenUrl: (String) -> Unit
 ) {
     val ui by NearlaneRuntime.state.collectAsState()
+    val palette = LocalNearlanePalette.current
     val context = LocalContext.current
+    val snackbarHostState = remember { SnackbarHostState() }
 
-    var manualAddr by remember { mutableStateOf("") }
-    var pairInput by remember { mutableStateOf("") }
-    var showTextDialog by remember { mutableStateOf(false) }
-    var textDraft by remember { mutableStateOf("") }
+    // Transient feedback snackbar instead of permanent stacked banner
+    LaunchedEffect(ui.statusBanner) {
+        val msg = ui.statusBanner
+        if (!msg.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(message = msg, duration = SnackbarDuration.Short)
+            NearlaneRuntime.setBanner(null)
+        }
+    }
+
+    // Dialog states
+    var showTextComposer by remember { mutableStateOf(false) }
+    var showManualIpDialog by remember { mutableStateOf(false) }
+    var showPairOpenDialog by remember { mutableStateOf(false) }
+    var showPairJoinDialog by remember { mutableStateOf(false) }
+    var manualAddrDraft by remember { mutableStateOf("") }
+    var directPickTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) {
-            onStageFiles(uris)
+            val target = directPickTarget
+            directPickTarget = null
+            if (target != null) {
+                onSendFilesDirect(target.first, target.second, uris)
+            } else {
+                onStageFiles(uris)
+            }
+        } else {
+            directPickTarget = null
         }
     }
 
     val folderPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { treeUri ->
-        if (treeUri != null) {
-            onStageFolder(treeUri)
-        }
+        if (treeUri != null) onStageFolder(treeUri)
     }
 
     val mediaPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(50)
     ) { uris ->
-        if (uris.isNotEmpty()) {
-            onStageMedia(uris)
-        }
+        if (uris.isNotEmpty()) onStageMedia(uris)
     }
 
-    if (showTextDialog) {
-        AlertDialog(
-            onDismissRequest = { showTextDialog = false },
-            containerColor = CarbonCard,
-            title = { Text("发送文本", fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = textDraft,
-                        onValueChange = { textDraft = it },
-                        label = { Text("输入文字、代码或链接…") },
-                        minLines = 4,
-                        maxLines = 8,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    TextButton(
-                        onClick = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                            if (clip.isNotBlank()) textDraft = clip
-                        }
-                    ) {
-                        Text("粘贴剪贴板", color = SignalVermilionLight)
-                    }
-                }
+    // Global Incoming Guest SAS Approval Modal (appears cleanly over ANY tab!)
+    val activeOffer = ui.guestOffers.firstOrNull()
+    if (activeOffer != null) {
+        GuestApprovalModal(
+            offer = activeOffer,
+            onAccept = { onRespondGuest(activeOffer.offerId, true, false) },
+            onDecline = { onRespondGuest(activeOffer.offerId, false, false) }
+        )
+    }
+
+    // Text Composer Dialog
+    if (showTextComposer) {
+        TextComposerDialog(
+            peers = ui.peers,
+            busy = ui.busy,
+            onDismiss = { showTextComposer = false },
+            onStage = { text ->
+                onStageText(text, false)
+                showTextComposer = false
             },
-            confirmButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        enabled = textDraft.isNotBlank(),
-                        onClick = {
-                            onStageText(textDraft, false)
-                            textDraft = ""
-                            showTextDialog = false
-                        }
-                    ) {
-                        Text("加入队列")
-                    }
-                    val directTarget = manualAddr.trim().ifBlank { ui.peers.firstOrNull()?.address.orEmpty() }
-                    val directSpki = ui.peers.firstOrNull { it.address == directTarget }?.spkiHex
-                    Button(
-                        enabled = !ui.busy && textDraft.isNotBlank() && directTarget.isNotBlank(),
-                        colors = ButtonDefaults.buttonColors(containerColor = SignalVermilion),
-                        onClick = {
-                            onSendTextDirect(directTarget, directSpki, textDraft.trim(), false)
-                            textDraft = ""
-                            showTextDialog = false
-                        }
-                    ) {
-                        Text("立即发送")
-                    }
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showTextDialog = false }) {
-                    Text("取消", color = Color(0xFF9CA3AF))
+            onSendDirect = { peer, text ->
+                onSendTextDirect(peer.address, peer.spkiHex, text, false)
+                showTextComposer = false
+            }
+        )
+    }
+
+    // Manual IP:Port Direct Send Dialog
+    if (showManualIpDialog) {
+        ManualTargetDialog(
+            initialAddr = manualAddrDraft,
+            stagedCount = stagedEntries.size,
+            onDismiss = { showManualIpDialog = false },
+            onConfirm = { addr ->
+                manualAddrDraft = addr
+                showManualIpDialog = false
+                if (stagedEntries.isNotEmpty()) {
+                    onSendStaged(addr, null)
+                } else {
+                    directPickTarget = addr to null
+                    filePicker.launch(arrayOf("*/*"))
                 }
             }
         )
     }
 
+    // Pairing Share Dialog
+    if (showPairOpenDialog) {
+        PairOpenDialog(
+            pairingUri = ui.pairingUri,
+            onCopy = { uri ->
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("Nearlane Pair", uri))
+                NearlaneRuntime.setBanner("已复制配对链接")
+            },
+            onDismiss = { showPairOpenDialog = false }
+        )
+    }
+
+    // Pairing Join Dialog
+    if (showPairJoinDialog) {
+        PairJoinDialog(
+            busy = ui.busy,
+            onJoin = { uri ->
+                onJoinPairing(uri)
+                showPairJoinDialog = false
+            },
+            onDismiss = { showPairJoinDialog = false }
+        )
+    }
+
     Scaffold(
-        containerColor = CarbonSurface,
+        containerColor = palette.background,
+        snackbarHost = {
+            SnackbarHost(hostState = snackbarHostState) { data ->
+                Snackbar(
+                    snackbarData = data,
+                    containerColor = palette.textPrimary,
+                    contentColor = palette.background,
+                    shape = RoundedCornerShape(14.dp)
+                )
+            }
+        },
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = CarbonSurface,
-                    titleContentColor = Color.White
+                    containerColor = palette.background,
+                    titleContentColor = palette.textPrimary
                 ),
                 title = {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Box(
-                            modifier = Modifier
-                                .size(10.dp)
-                                .clip(CircleShape)
-                                .background(if (ui.running) OnlineGreen else Color(0xFFF59E0B))
-                        )
-                        Text(stringResource(R.string.app_name), fontWeight = FontWeight.Bold)
-                    }
+                    Text(
+                        text = when (selectedTab) {
+                            MobileTab.RECEIVE -> "接收"
+                            MobileTab.SEND -> "发送"
+                            MobileTab.SETTINGS -> "设置"
+                        },
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
                 },
                 actions = {
-                    TextButton(onClick = onRefresh) {
-                        Text("刷新", color = SignalVermilionLight)
+                    if (selectedTab == MobileTab.SEND) {
+                        TextButton(onClick = { showManualIpDialog = true }) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                SmallVectorIcon(SmallIconKind.KEYPAD, palette.accent, 16.dp)
+                                Text("手动 IP", color = palette.accent, fontWeight = FontWeight.Medium)
+                            }
+                        }
+                    }
+                    IconButton(onClick = onRefresh) {
+                        SmallVectorIcon(SmallIconKind.REFRESH, palette.textSecondary, 20.dp)
                     }
                 }
             )
+        },
+        bottomBar = {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                // Floating Live Transfer Pill docked seamlessly above bottom navigation
+                val topTransfer = ui.transfers.firstOrNull()
+                if (topTransfer != null) {
+                    FloatingTransferPill(
+                        transfer = topTransfer,
+                        onDismiss = { onDismissTransfer(topTransfer.transferIdHex) }
+                    )
+                }
+
+                HorizontalDivider(thickness = 0.5.dp, color = palette.divider)
+                NavigationBar(
+                    containerColor = palette.surface,
+                    tonalElevation = 0.dp
+                ) {
+                    NavigationBarItem(
+                        selected = selectedTab == MobileTab.RECEIVE,
+                        onClick = { onSelectTab(MobileTab.RECEIVE) },
+                        icon = {
+                            Box {
+                                SmallVectorIcon(
+                                    SmallIconKind.TAB_RECEIVE,
+                                    if (selectedTab == MobileTab.RECEIVE) palette.accent else palette.textSecondary,
+                                    22.dp
+                                )
+                                if (ui.recentTexts.isNotEmpty() || ui.guestOffers.isNotEmpty()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(palette.accent)
+                                    )
+                                }
+                            }
+                        },
+                        label = { Text("接收", fontWeight = if (selectedTab == MobileTab.RECEIVE) FontWeight.SemiBold else FontWeight.Normal) },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedTextColor = palette.accent,
+                            unselectedTextColor = palette.textSecondary,
+                            indicatorColor = palette.accentSoft
+                        )
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == MobileTab.SEND,
+                        onClick = { onSelectTab(MobileTab.SEND) },
+                        icon = {
+                            Box {
+                                SmallVectorIcon(
+                                    SmallIconKind.TAB_SEND,
+                                    if (selectedTab == MobileTab.SEND) palette.accent else palette.textSecondary,
+                                    22.dp
+                                )
+                                if (stagedEntries.isNotEmpty()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(palette.accent)
+                                    )
+                                }
+                            }
+                        },
+                        label = {
+                            Text(
+                                if (stagedEntries.isNotEmpty()) "发送 (${stagedEntries.size})" else "发送",
+                                fontWeight = if (selectedTab == MobileTab.SEND) FontWeight.SemiBold else FontWeight.Normal
+                            )
+                        },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedTextColor = palette.accent,
+                            unselectedTextColor = palette.textSecondary,
+                            indicatorColor = palette.accentSoft
+                        )
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == MobileTab.SETTINGS,
+                        onClick = { onSelectTab(MobileTab.SETTINGS) },
+                        icon = {
+                            Box {
+                                SmallVectorIcon(
+                                    SmallIconKind.TAB_SETTINGS,
+                                    if (selectedTab == MobileTab.SETTINGS) palette.accent else palette.textSecondary,
+                                    22.dp
+                                )
+                                if (ui.updateInfo.hasUpdate) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(palette.accent)
+                                    )
+                                }
+                            }
+                        },
+                        label = { Text("设置", fontWeight = if (selectedTab == MobileTab.SETTINGS) FontWeight.SemiBold else FontWeight.Normal) },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedTextColor = palette.accent,
+                            unselectedTextColor = palette.textSecondary,
+                            indicatorColor = palette.accentSoft
+                        )
+                    )
+                }
+            }
         }
     ) { padding ->
-        LazyColumn(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-            contentPadding = PaddingValues(bottom = 28.dp)
         ) {
-            // Status / Feedback Banner
-            if (!ui.statusBanner.isNullOrBlank()) {
-                item {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = SignalVermilion.copy(alpha = 0.18f)),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(ui.statusBanner.orEmpty(), modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                            TextButton(onClick = { NearlaneRuntime.setBanner(null) }) {
-                                Text("关闭", color = SignalVermilionLight)
-                            }
-                        }
-                    }
-                }
-            }
+            when (selectedTab) {
+                MobileTab.RECEIVE -> ReceiveTabScreen(
+                    ui = ui,
+                    onCopyAddr = { addr ->
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("Nearlane", addr))
+                        NearlaneRuntime.setBanner("已复制本机地址：$addr")
+                    },
+                    onSetVisibility = onSetVisibility,
+                    onCopyReceivedText = { text ->
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("Nearlane Text", text))
+                        NearlaneRuntime.setBanner("已复制到剪贴板")
+                    },
+                    onDismissReceivedText = onDismissReceivedText,
+                    onOpenReceivedFile = onOpenReceivedFile,
+                    onShareReceivedFile = onShareReceivedFile
+                )
 
-            // 1. Local Device Status Card
-            item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = CarbonCard),
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = ui.deviceName.ifBlank { Build.MODEL ?: "Android" },
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                val addrLabel = if (ui.localIp.isNotEmpty()) "${ui.localIp}:${ui.listenPort}" else "UDP ${ui.listenPort}"
-                                Text(
-                                    text = if (ui.running) "$addrLabel · QUIC mTLS 1.3" else "正在启动本地引擎…",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = if (ui.running) OnlineGreen else Color(0xFFF59E0B)
-                                )
-                            }
-                            if (ui.localIp.isNotEmpty()) {
-                                OutlinedButton(onClick = {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("Nearlane", "${ui.localIp}:${ui.listenPort}"))
-                                    NearlaneRuntime.setBanner("已复制本机地址：${ui.localIp}:${ui.listenPort}")
-                                }) {
-                                    Text("复制地址")
-                                }
-                            }
-                        }
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf(
-                                "Everyone" to stringResource(R.string.visibility_everyone),
-                                "FleetOnly" to stringResource(R.string.visibility_fleet_only),
-                                "Stealth" to stringResource(R.string.visibility_stealth)
-                            ).forEach { (mode, label) ->
-                                FilterChip(
-                                    selected = ui.visibility == mode,
-                                    onClick = { onSetVisibility(mode) },
-                                    label = { Text(label, style = MaterialTheme.typography.labelSmall) }
-                                )
-                            }
-                        }
-
-                        Text(
-                            text = "已自动同步至系统「下载/Nearlane」（照片与视频已同步至系统相册）",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFF9CA3AF)
+                MobileTab.SEND -> SendTabScreen(
+                    ui = ui,
+                    stagedEntries = stagedEntries,
+                    onPickFiles = {
+                        directPickTarget = null
+                        filePicker.launch(arrayOf("*/*"))
+                    },
+                    onPickFolder = { folderPicker.launch(null) },
+                    onPickMedia = {
+                        mediaPicker.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
                         )
-                    }
-                }
-            }
-
-            // 1.5 Live Transfer Progress & Error Cards
-            if (ui.transfers.isNotEmpty()) {
-                item {
-                    Text("实时传输进度", style = MaterialTheme.typography.titleSmall, color = SignalVermilionLight)
-                }
-                items(ui.transfers.take(4), key = { it.transferIdHex }) { t ->
-                    val isFailed = t.status == "failed"
-                    val isDone = t.status == "completed"
-                    val pct = if (t.totalBytes > 0L) {
-                        (t.bytesTransferred.toFloat() / t.totalBytes.toFloat()).coerceIn(0f, 1f)
-                    } else if (isDone) 1f else 0f
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = if (isFailed) Color(0xFF2B181A) else CarbonCard
-                        ),
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(
-                            1.dp,
+                    },
+                    onOpenTextComposer = { showTextComposer = true },
+                    onReadClipboard = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val clip = cm.primaryClip
+                        if (clip == null || clip.itemCount == 0) {
+                            NearlaneRuntime.setBanner("当前剪贴板为空")
+                        } else {
+                            val first = clip.getItemAt(0)
+                            val clipUri = first.uri
+                            val clipText = first.coerceToText(context)?.toString()?.trim().orEmpty()
                             when {
-                                isFailed -> Color(0xFFEF4444).copy(alpha = 0.55f)
-                                isDone -> OnlineGreen.copy(alpha = 0.45f)
-                                else -> SignalVermilionLight.copy(alpha = 0.45f)
+                                clipUri != null -> onStageFiles(listOf(clipUri))
+                                clipText.isNotEmpty() -> onStageText(clipText, true)
+                                else -> NearlaneRuntime.setBanner("剪贴板无可用文本或文件")
                             }
-                        )
+                        }
+                    },
+                    onRemoveStaged = onRemoveStaged,
+                    onClearStaged = onClearStaged,
+                    onTapPeer = { peer ->
+                        if (stagedEntries.isNotEmpty()) {
+                            onSendStaged(peer.address, peer.spkiHex)
+                        } else {
+                            directPickTarget = peer.address to peer.spkiHex
+                            filePicker.launch(arrayOf("*/*"))
+                        }
+                    },
+                    onRefresh = onRefresh
+                )
+
+                MobileTab.SETTINGS -> SettingsTabScreen(
+                    ui = ui,
+                    onOpenPairing = {
+                        onOpenPairing()
+                        showPairOpenDialog = true
+                    },
+                    onOpenJoinPairing = { showPairJoinDialog = true },
+                    onRefresh = onRefresh,
+                    onCheckUpdates = onCheckUpdates,
+                    onOpenUrl = onOpenUrl
+                )
+            }
+        }
+    }
+}
+
+// MARK: - Tab 1: Receive (Calm AirDrop-Style Presence & Clean Inbox)
+
+@Composable
+private fun ReceiveTabScreen(
+    ui: NearlaneUiState,
+    onCopyAddr: (String) -> Unit,
+    onSetVisibility: (String) -> Unit,
+    onCopyReceivedText: (String) -> Unit,
+    onDismissReceivedText: (String) -> Unit,
+    onOpenReceivedFile: (String) -> Unit,
+    onShareReceivedFile: (String) -> Unit
+) {
+    val palette = LocalNearlanePalette.current
+    val pulseTransition = rememberInfiniteTransition(label = "radar")
+    val pulseScale by pulseTransition.animateFloat(
+        initialValue = 1.0f,
+        targetValue = 1.48f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(2200, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "pulseScale"
+    )
+    val pulseAlpha by pulseTransition.animateFloat(
+        initialValue = 0.24f,
+        targetValue = 0.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(2200, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "pulseAlpha"
+    )
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp)
+    ) {
+        // 1. Calm Hero Presence Stage
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 12.dp, bottom = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Box(
+                    modifier = Modifier.size(116.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (ui.running && ui.visibility != "Stealth") {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            drawCircle(
+                                color = palette.accent.copy(alpha = pulseAlpha),
+                                radius = (size.minDimension / 2f) * (pulseScale / 1.48f)
+                            )
+                        }
+                    }
+                    Surface(
+                        modifier = Modifier.size(68.dp),
+                        shape = RoundedCornerShape(20.dp),
+                        color = if (ui.visibility == "Stealth") palette.surfaceElevated else palette.accent
                     ) {
-                        Column(
-                            modifier = Modifier.fillMaxWidth().padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "${if (t.direction == "send") "→" else "←"} ${t.peerName} · ${t.status}",
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.weight(1f),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                if (!t.isActive) {
-                                    TextButton(
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                        onClick = { onDismissTransfer(t.transferIdHex) }
-                                    ) {
-                                        Text("关闭", style = MaterialTheme.typography.labelSmall, color = Color(0xFF9CA3AF))
-                                    }
-                                }
-                            }
-                            if (t.isActive || isDone) {
-                                LinearProgressIndicator(
-                                    progress = { pct },
-                                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(99.dp)),
-                                    color = if (isDone) OnlineGreen else SignalVermilionLight,
-                                    trackColor = Color.White.copy(alpha = 0.10f)
-                                )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text(
-                                        text = "${formatBytes(t.bytesTransferred)} / ${formatBytes(t.totalBytes)} (${t.entriesCompleted}/${t.totalEntries})",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = Color(0xFF9CA3AF)
-                                    )
-                                    if (t.speedBytesPerSec > 0L && t.isActive) {
-                                        Text(
-                                            text = "${formatBytes(t.speedBytesPerSec)}/s",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontFamily = FontFamily.Monospace,
-                                            color = SignalVermilionLight
-                                        )
-                                    }
-                                }
-                            }
-                            if (!t.errorMessage.isNullOrBlank()) {
-                                Text(
-                                    text = t.errorMessage,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Color(0xFFFCA5A5)
-                                )
-                            }
+                        Box(contentAlignment = Alignment.Center) {
+                            NearDockLogoMark(
+                                tint = if (ui.visibility == "Stealth") palette.textSecondary else Color.White,
+                                modifier = Modifier.size(40.dp)
+                            )
                         }
                     }
                 }
-            }
 
-            // 2. Received Text & Clipboard Inbox
-            if (ui.recentTexts.isNotEmpty()) {
-                item {
-                    Text("收到的文本与剪贴板", style = MaterialTheme.typography.titleSmall, color = SignalVermilionLight)
-                }
-                items(ui.recentTexts, key = { it.transferIdHex }) { snippet ->
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = Color(0xFF241B18)),
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, SignalVermilion.copy(alpha = 0.35f))
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = ui.deviceName.ifBlank { Build.MODEL ?: "Android" },
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
+                    )
+
+                    val addrText = if (ui.localIp.isNotEmpty()) "${ui.localIp}:${ui.listenPort}" else "UDP ${ui.listenPort}"
+                    Surface(
+                        shape = CircleShape,
+                        color = palette.surface,
+                        border = BorderStroke(0.5.dp, palette.divider),
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable(enabled = ui.localIp.isNotEmpty()) { onCopyAddr(addrText) }
                     ) {
-                        Column(
-                            modifier = Modifier.fillMaxWidth().padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Text(snippet.peerName, fontWeight = FontWeight.Bold)
-                                    Surface(
-                                        color = SignalVermilion.copy(alpha = 0.25f),
-                                        shape = RoundedCornerShape(99.dp)
-                                    ) {
-                                        Text(
-                                            text = if (snippet.kind == "clipboard") "剪贴板" else "文本",
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = SignalVermilionLight
-                                        )
-                                    }
-                                }
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Button(
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                        colors = ButtonDefaults.buttonColors(containerColor = SignalVermilion),
-                                        onClick = {
-                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                            cm.setPrimaryClip(ClipData.newPlainText("Nearlane Text", snippet.text))
-                                            NearlaneRuntime.setBanner("已复制到系统剪贴板")
-                                        }
-                                    ) {
-                                        Text("复制", style = MaterialTheme.typography.labelMedium)
-                                    }
-                                    TextButton(onClick = { onDismissReceivedText(snippet.transferIdHex) }) {
-                                        Text("关闭", color = Color(0xFF9CA3AF), style = MaterialTheme.typography.labelMedium)
-                                    }
-                                }
-                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(if (ui.running) palette.online else Color(0xFFF59E0B))
+                            )
                             Text(
-                                text = snippet.text,
-                                style = MaterialTheme.typography.bodySmall,
+                                text = if (ui.running) addrText else "正在启动本地引擎…",
+                                style = MaterialTheme.typography.labelMedium,
                                 fontFamily = FontFamily.Monospace,
-                                color = Color(0xFFE5E7EB),
-                                maxLines = 5,
-                                overflow = TextOverflow.Ellipsis
+                                color = palette.textPrimary
                             )
+                            if (ui.localIp.isNotEmpty()) {
+                                SmallVectorIcon(SmallIconKind.COPY, palette.textSecondary, 14.dp)
+                            }
                         }
                     }
                 }
-            }
 
-            // 3. Pending Incoming Guest Offers (6-digit SAS verification)
-            if (ui.guestOffers.isNotEmpty()) {
-                item {
-                    Text("待确认的传入传输", style = MaterialTheme.typography.titleSmall, color = SignalVermilionLight)
-                }
-                items(ui.guestOffers, key = { it.offerId }) { offer ->
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = Color(0xFF2A1D18)),
-                        shape = RoundedCornerShape(14.dp)
+                // Clean 3-Segment Visibility Pill Switcher
+                Surface(
+                    shape = CircleShape,
+                    color = palette.surfaceElevated,
+                    modifier = Modifier.fillMaxWidth(0.88f)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                        listOf(
+                            "Everyone" to "所有人",
+                            "FleetOnly" to "仅自有",
+                            "Stealth" to "隐身"
+                        ).forEach { (mode, label) ->
+                            val selected = ui.visibility == mode
+                            Surface(
+                                shape = CircleShape,
+                                color = if (selected) palette.surface else Color.Transparent,
+                                shadowElevation = if (selected) 1.dp else 0.dp,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(CircleShape)
+                                    .clickable { onSetVisibility(mode) }
                             ) {
-                                Text(offer.peerName, fontWeight = FontWeight.Bold)
-                                Surface(
-                                    color = SignalVermilion.copy(alpha = 0.25f),
-                                    shape = RoundedCornerShape(99.dp)
-                                ) {
-                                    Text(
-                                        text = "SAS ${offer.sasCode}",
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Bold,
-                                        color = SignalVermilionLight
-                                    )
-                                }
-                            }
-                            Text(
-                                text = "${offer.totalEntries} 项 (${formatBytes(offer.totalBytes)}) · ${offer.fileNames.joinToString(", ")}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color(0xFFD1D5DB)
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Button(
-                                    onClick = { onRespondGuest(offer.offerId, true, false) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = SignalVermilion)
-                                ) {
-                                    Text(stringResource(R.string.guest_accept))
-                                }
-                                OutlinedButton(onClick = { onRespondGuest(offer.offerId, false, false) }) {
-                                    Text(stringResource(R.string.guest_decline))
-                                }
+                                Text(
+                                    text = label,
+                                    modifier = Modifier.padding(vertical = 8.dp),
+                                    textAlign = TextAlign.Center,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) palette.textPrimary else palette.textSecondary
+                                )
                             }
                         }
                     }
                 }
             }
+        }
 
-            // 4. 5-Category Send Selector (文件 · 文件夹 · 媒体 · 文本 · 剪贴板)
+        // 2. Received Texts & Clipboard (shown cleanly only when present)
+        if (ui.recentTexts.isNotEmpty()) {
             item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = CarbonCard),
-                    shape = RoundedCornerShape(16.dp)
+                Text(
+                    text = "收到的文本与剪贴板",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textSecondary,
+                    modifier = Modifier.padding(start = 4.dp)
+                )
+            }
+            items(ui.recentTexts, key = { it.transferIdHex }) { snippet ->
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = palette.surface,
+                    border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.28f))
                 ) {
                     Column(
                         modifier = Modifier.fillMaxWidth().padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("选择要发送的内容", style = MaterialTheme.typography.titleSmall, color = SignalVermilionLight)
-                            if (ui.busy) {
-                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                            }
-                        }
-
-                        // Row 1: 文件 / 文件夹 / 媒体
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            CategorySendTile(
-                                icon = SendCategoryIcon.FILE,
-                                label = "文件",
-                                enabled = !ui.busy,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                filePicker.launch(arrayOf("*/*"))
-                            }
-                            CategorySendTile(
-                                icon = SendCategoryIcon.FOLDER,
-                                label = "文件夹",
-                                enabled = !ui.busy,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                folderPicker.launch(null)
-                            }
-                            CategorySendTile(
-                                icon = SendCategoryIcon.MEDIA,
-                                label = "媒体",
-                                enabled = !ui.busy,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                mediaPicker.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-                                )
-                            }
-                        }
-
-                        // Row 2: 文本 / 剪贴板
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            CategorySendTile(
-                                icon = SendCategoryIcon.TEXT,
-                                label = "文本",
-                                enabled = !ui.busy,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                showTextDialog = true
-                            }
-                            CategorySendTile(
-                                icon = SendCategoryIcon.CLIPBOARD,
-                                label = "剪贴板",
-                                enabled = !ui.busy,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                val clip = cm.primaryClip
-                                if (clip == null || clip.itemCount == 0) {
-                                    NearlaneRuntime.setBanner("当前剪贴板为空")
-                                } else {
-                                    val first = clip.getItemAt(0)
-                                    val clipUri = first.uri
-                                    val clipText = first.coerceToText(context)?.toString()?.trim().orEmpty()
-                                    if (clipUri != null) {
-                                        onStageFiles(listOf(clipUri))
-                                    } else if (clipText.isNotEmpty()) {
-                                        onStageText(clipText, true)
-                                    } else {
-                                        NearlaneRuntime.setBanner("当前剪贴板无可用文本或文件")
-                                    }
-                                }
-                            }
-                        }
-
-                        // Staged Selection Queue
-                        if (stagedEntries.isNotEmpty()) {
-                            HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "待发送队列（${stagedEntries.size} 项）",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                TextButton(onClick = onClearStaged) {
-                                    Text("清空", color = Color(0xFF9CA3AF))
-                                }
-                            }
-
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                stagedEntries.forEach { entry ->
-                                    Surface(
-                                        color = CarbonTile,
-                                        shape = RoundedCornerShape(10.dp)
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            CategoryVectorIcon(kind = entry.icon, tint = SignalVermilionLight, modifier = Modifier.size(18.dp))
-                                            Text(
-                                                text = entry.label,
-                                                modifier = Modifier.weight(1f),
-                                                style = MaterialTheme.typography.bodySmall,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            Surface(
-                                                color = SignalVermilion.copy(alpha = 0.22f),
-                                                shape = RoundedCornerShape(99.dp)
-                                            ) {
-                                                Text(
-                                                    text = entry.badge,
-                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = SignalVermilionLight
-                                                )
-                                            }
-                                            TextButton(
-                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                                onClick = { onRemoveStaged(entry.id) }
-                                            ) {
-                                                Text("移除", style = MaterialTheme.typography.labelSmall, color = Color(0xFF9CA3AF))
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            if (manualAddr.isNotBlank()) {
-                                val spki = ui.peers.firstOrNull { it.address == manualAddr.trim() }?.spkiHex
-                                Button(
-                                    enabled = !ui.busy,
-                                    colors = ButtonDefaults.buttonColors(containerColor = SignalVermilion),
-                                    modifier = Modifier.fillMaxWidth(),
-                                    onClick = { onSendStaged(manualAddr.trim(), spki) }
-                                ) {
-                                    Text("发送这 ${stagedEntries.size} 项至 ${manualAddr.trim()}")
-                                }
-                            } else {
-                                Text(
-                                    text = "点击下方任意在线设备的「发送」按钮即可立即发出。",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color(0xFF9CA3AF)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 5. Discovered Nearby LAN Devices (NsdManager + Rust mDNS)
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("附近设备（局域网自动发现）", style = MaterialTheme.typography.titleSmall)
-                    Text("${ui.peers.size} 台在线", style = MaterialTheme.typography.labelSmall, color = Color(0xFF9CA3AF))
-                }
-            }
-
-            if (ui.peers.isEmpty()) {
-                item {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = CarbonCard),
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        Text(
-                            text = "暂未发现附近设备。请确认手机与目标设备处于同一 Wi-Fi 局域网，或在下方手动输入 IP:端口 发送。",
-                            modifier = Modifier.padding(14.dp),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFF9CA3AF)
-                        )
-                    }
-                }
-            } else {
-                items(ui.peers, key = { it.address }) { peer ->
-                    val isSelected = manualAddr.trim() == peer.address
-                    Card(
-                        modifier = Modifier.clickable {
-                            manualAddr = peer.address
-                            NearlaneRuntime.setBanner("已选择目标设备：${peer.name} (${peer.address})")
-                        },
-                        colors = CardDefaults.cardColors(containerColor = CarbonCard),
-                        shape = RoundedCornerShape(14.dp),
-                        border = if (isSelected) BorderStroke(1.5.dp, SignalVermilionLight) else null
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(14.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(peer.name, fontWeight = FontWeight.SemiBold)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
                                 Text(
-                                    text = "${peer.address} · ${peer.source}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = Color(0xFF9CA3AF)
+                                    text = snippet.peerName,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary
+                                )
+                                Surface(
+                                    shape = CircleShape,
+                                    color = palette.accentSoft
+                                ) {
+                                    Text(
+                                        text = if (snippet.kind == "clipboard") "剪贴板" else "文本",
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.accent
+                                    )
+                                }
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Button(
+                                    onClick = { onCopyReceivedText(snippet.text) },
+                                    shape = CircleShape,
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(32.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = palette.accent)
+                                ) {
+                                    Text("复制", style = MaterialTheme.typography.labelMedium)
+                                }
+                                IconButton(
+                                    onClick = { onDismissReceivedText(snippet.transferIdHex) },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    SmallVectorIcon(SmallIconKind.CLOSE, palette.textSecondary, 16.dp)
+                                }
+                            }
+                        }
+                        Text(
+                            text = snippet.text,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontFamily = FontFamily.Monospace,
+                            color = palette.textPrimary,
+                            maxLines = 5,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+
+        // 3. Recently Received Files (single grouped surface with hairline dividers)
+        if (ui.receivedFiles.isNotEmpty()) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "最近接收",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textSecondary
+                    )
+                    Text(
+                        text = "已同步至系统下载与相册",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.textSecondary
+                    )
+                }
+            }
+            item {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = palette.surface,
+                    border = BorderStroke(0.5.dp, palette.divider)
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        val shown = ui.receivedFiles.take(10)
+                        shown.forEachIndexed { idx, rf ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onOpenReceivedFile(rf.absolutePath) }
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Surface(
+                                    modifier = Modifier.size(38.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = palette.surfaceElevated
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        CategoryVectorIcon(SendCategoryIcon.FILE, palette.accent, 18.dp)
+                                    }
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = rf.name,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        color = palette.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = formatBytes(rf.sizeBytes),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.textSecondary
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { onShareReceivedFile(rf.absolutePath) },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    SmallVectorIcon(SmallIconKind.SHARE, palette.textSecondary, 18.dp)
+                                }
+                            }
+                            if (idx < shown.lastIndex) {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(start = 66.dp),
+                                    thickness = 0.5.dp,
+                                    color = palette.divider
                                 )
                             }
-                            Button(
-                                enabled = !ui.busy,
-                                colors = ButtonDefaults.buttonColors(containerColor = SignalVermilion),
-                                onClick = {
-                                    manualAddr = peer.address
-                                    if (stagedEntries.isNotEmpty()) {
-                                        onSendStaged(peer.address, peer.spkiHex)
-                                    } else {
-                                        filePicker.launch(arrayOf("*/*"))
-                                    }
-                                }
-                            ) {
-                                Text(if (stagedEntries.isNotEmpty()) "发送 (${stagedEntries.size})" else "发文件")
-                            }
                         }
                     }
                 }
             }
-
-            // 6. Direct IP:Port Input
+        } else if (ui.recentTexts.isEmpty()) {
             item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = CarbonCard),
-                    shape = RoundedCornerShape(16.dp)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("手动目标地址（IP:端口）", style = MaterialTheme.typography.titleSmall)
-                        OutlinedTextField(
-                            value = manualAddr,
-                            onValueChange = { manualAddr = it },
-                            label = { Text("对方 IP:端口（如 192.168.40.214:53318）") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
+                    Text(
+                        text = if (ui.visibility == "Stealth") "当前处于隐身模式，局域网设备无法发现本机" else "等待同一局域网内的设备发送…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textSecondary,
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        text = "接收的文件会自动同步至系统「下载/Nearlane」与相册",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.textSecondary.copy(alpha = 0.75f),
+                        textAlign = TextAlign.Center
+                    )
                 }
             }
+        }
+    }
+}
 
-            // 6.5 Recently Received Files (with one-tap Open / Share)
-            if (ui.receivedFiles.isNotEmpty()) {
-                item {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = CarbonCard),
-                        shape = RoundedCornerShape(16.dp)
+// MARK: - Tab 2: Send (Clean 5-Category Bento + Horizontal Queue + Nearby Peers)
+
+@Composable
+private fun SendTabScreen(
+    ui: NearlaneUiState,
+    stagedEntries: List<AndroidStagedEntry>,
+    onPickFiles: () -> Unit,
+    onPickFolder: () -> Unit,
+    onPickMedia: () -> Unit,
+    onOpenTextComposer: () -> Unit,
+    onReadClipboard: () -> Unit,
+    onRemoveStaged: (String) -> Unit,
+    onClearStaged: () -> Unit,
+    onTapPeer: (PeerUiModel) -> Unit,
+    onRefresh: () -> Unit
+) {
+    val palette = LocalNearlanePalette.current
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
+    ) {
+        // 1. Clean 5-Category Bento Selector
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "选择内容",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textSecondary,
+                    modifier = Modifier.padding(start = 4.dp)
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    SendCategoryBentoTile(SendCategoryIcon.FILE, "文件", !ui.busy, Modifier.weight(1f), onPickFiles)
+                    SendCategoryBentoTile(SendCategoryIcon.FOLDER, "文件夹", !ui.busy, Modifier.weight(1f), onPickFolder)
+                    SendCategoryBentoTile(SendCategoryIcon.MEDIA, "媒体", !ui.busy, Modifier.weight(1f), onPickMedia)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    SendCategoryBentoTile(SendCategoryIcon.TEXT, "文本", !ui.busy, Modifier.weight(1f), onOpenTextComposer)
+                    SendCategoryBentoTile(SendCategoryIcon.CLIPBOARD, "剪贴板", !ui.busy, Modifier.weight(1f), onReadClipboard)
+                }
+            }
+        }
+
+        // 2. Compact Horizontal Staged Selection Strip (never pushes devices off-screen!)
+        if (stagedEntries.isNotEmpty()) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(
-                            modifier = Modifier.fillMaxWidth().padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                        Text(
+                            text = "已选 ${stagedEntries.size} 项 · 点下方设备发送",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.accent
+                        )
+                        Text(
+                            text = "清空",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.textSecondary,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { onClearStaged() }
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(stagedEntries, key = { it.id }) { entry ->
+                            Surface(
+                                shape = CircleShape,
+                                color = palette.surface,
+                                border = BorderStroke(0.5.dp, palette.divider)
                             ) {
-                                Text("已接收文件（已同步至下载/相册）", style = MaterialTheme.typography.titleSmall, color = SignalVermilionLight)
-                                Text("${ui.receivedFiles.size} 项", style = MaterialTheme.typography.labelSmall, color = Color(0xFF9CA3AF))
-                            }
-                            ui.receivedFiles.take(8).forEach { rf ->
-                                Surface(
-                                    color = CarbonTile,
-                                    shape = RoundedCornerShape(10.dp)
+                                Row(
+                                    modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    CategoryVectorIcon(entry.icon, palette.accent, 15.dp)
+                                    Text(
+                                        text = entry.label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = palette.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.widthIn(max = 150.dp)
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(22.dp)
+                                            .clip(CircleShape)
+                                            .clickable { onRemoveStaged(entry.id) },
+                                        contentAlignment = Alignment.Center
                                     ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = rf.relativePath,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                fontWeight = FontWeight.Medium,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            Text(
-                                                text = formatBytes(rf.sizeBytes),
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontFamily = FontFamily.Monospace,
-                                                color = Color(0xFF9CA3AF)
-                                            )
-                                        }
-                                        OutlinedButton(
-                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                                            onClick = { onOpenReceivedFile(rf.absolutePath) }
-                                        ) {
-                                            Text("打开", style = MaterialTheme.typography.labelSmall)
-                                        }
-                                        TextButton(
-                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                                            onClick = { onShareReceivedFile(rf.absolutePath) }
-                                        ) {
-                                            Text("分享", style = MaterialTheme.typography.labelSmall, color = SignalVermilionLight)
-                                        }
+                                        SmallVectorIcon(SmallIconKind.CLOSE, palette.textSecondary, 12.dp)
                                     }
                                 }
                             }
@@ -1326,109 +1672,146 @@ fun NearlaneAndroidApp(
                     }
                 }
             }
+        }
 
-            // 7. Fleet Pairing Card
+        // 3. Nearby Discovered Devices
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "附近设备",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textSecondary
+                )
+                Text(
+                    text = "${ui.peers.size} 台在线",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (ui.peers.isNotEmpty()) palette.online else palette.textSecondary
+                )
+            }
+        }
+
+        if (ui.peers.isEmpty()) {
             item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = CarbonCard),
-                    shape = RoundedCornerShape(16.dp)
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = palette.surface,
+                    border = BorderStroke(0.5.dp, palette.divider)
                 ) {
-                    Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("自有设备配对（免确认直传）", style = MaterialTheme.typography.titleSmall)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = onOpenPairing) {
-                                Text("生成配对链接")
-                            }
-                            if (ui.pairingUri.isNotEmpty()) {
-                                OutlinedButton(onClick = {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("Nearlane Pair", ui.pairingUri))
-                                    NearlaneRuntime.setBanner("已复制配对链接")
-                                }) {
-                                    Text("复制链接")
-                                }
-                            }
-                        }
-                        if (ui.pairingUri.isNotEmpty()) {
-                            Text(
-                                text = ui.pairingUri,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontFamily = FontFamily.Monospace,
-                                color = Color(0xFF9CA3AF)
-                            )
-                        }
-                        OutlinedTextField(
-                            value = pairInput,
-                            onValueChange = { pairInput = it },
-                            label = { Text("粘贴对方 nearlane://pair?... 链接") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 24.dp, vertical = 28.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        SmallVectorIcon(SmallIconKind.WIFI, palette.textSecondary, 28.dp)
+                        Text(
+                            text = "暂未发现附近设备",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary
                         )
-                        Button(
-                            enabled = !ui.busy && pairInput.startsWith("nearlane://"),
-                            onClick = {
-                                onJoinPairing(pairInput.trim())
-                                pairInput = ""
-                            }
+                        Text(
+                            text = "请确保对方已打开 Nearlane 并连接同一 Wi-Fi，或点击右上角「手动 IP」直连。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textSecondary,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        OutlinedButton(
+                            onClick = onRefresh,
+                            shape = CircleShape,
+                            border = BorderStroke(0.8.dp, palette.divider)
                         ) {
-                            Text("加入配对")
+                            Text("重新扫描", color = palette.textPrimary)
                         }
                     }
                 }
             }
-
-            // 8. About & Manual Update Check Card
+        } else {
             item {
-                val upd = ui.updateInfo
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = CarbonCard),
-                    shape = RoundedCornerShape(16.dp)
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = palette.surface,
+                    border = BorderStroke(0.5.dp, palette.divider)
                 ) {
-                    Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("应用与更新", style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                text = "v${upd.currentVersion}",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontFamily = FontFamily.Monospace,
-                                color = Color(0xFF9CA3AF)
-                            )
-                        }
-                        if (upd.message.isNotEmpty()) {
-                            Text(
-                                text = upd.message,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (upd.hasUpdate) SignalVermilionLight else Color(0xFFD1D5DB)
-                            )
-                        }
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            OutlinedButton(
-                                enabled = !upd.checking,
-                                onClick = onCheckUpdates
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        ui.peers.forEachIndexed { idx, peer ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = !ui.busy) { onTapPeer(peer) }
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                Text(if (upd.checking) "正在检查…" else stringResource(R.string.action_check_updates))
-                            }
-                            if (upd.checking) {
-                                CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
-                            }
-                            if (upd.hasUpdate && upd.downloadUrl.isNotEmpty()) {
-                                Button(
-                                    colors = ButtonDefaults.buttonColors(containerColor = SignalVermilion),
-                                    onClick = { onOpenUrl(upd.downloadUrl) }
+                                Surface(
+                                    modifier = Modifier.size(44.dp),
+                                    shape = CircleShape,
+                                    color = if (peer.isFleet) palette.accentSoft else palette.surfaceElevated
                                 ) {
-                                    Text("下载新版本 APK")
+                                    Box(contentAlignment = Alignment.Center) {
+                                        SmallVectorIcon(
+                                            if (peer.isFleet) SmallIconKind.SHIELD else SmallIconKind.LAPTOP,
+                                            if (peer.isFleet) palette.accent else palette.textPrimary,
+                                            20.dp
+                                        )
+                                    }
                                 }
-                            } else if (upd.checked) {
-                                TextButton(onClick = { onOpenUrl(upd.releaseUrl) }) {
-                                    Text("查看 Release", color = SignalVermilionLight)
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = peer.name,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${peer.address} · ${if (peer.isFleet) "自有设备" else "访客"}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = palette.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
+                                if (stagedEntries.isNotEmpty()) {
+                                    Button(
+                                        enabled = !ui.busy,
+                                        onClick = { onTapPeer(peer) },
+                                        shape = CircleShape,
+                                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(36.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = palette.accent)
+                                    ) {
+                                        Text("发送", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                                    }
+                                } else {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = palette.surfaceElevated
+                                    ) {
+                                        Text(
+                                            text = "发文件",
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = palette.textPrimary
+                                        )
+                                    }
+                                }
+                            }
+                            if (idx < ui.peers.lastIndex) {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(start = 72.dp),
+                                    thickness = 0.5.dp,
+                                    color = palette.divider
+                                )
                             }
                         }
                     }
@@ -1436,4 +1819,618 @@ fun NearlaneAndroidApp(
             }
         }
     }
+}
+
+@Composable
+private fun SendCategoryBentoTile(
+    icon: SendCategoryIcon,
+    label: String,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val palette = LocalNearlanePalette.current
+    Surface(
+        modifier = modifier
+            .height(82.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+        shape = RoundedCornerShape(18.dp),
+        color = palette.surface,
+        border = BorderStroke(0.5.dp, palette.divider)
+    ) {
+        Column(
+            modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            CategoryVectorIcon(
+                kind = icon,
+                tint = if (enabled) palette.accent else palette.textSecondary.copy(alpha = 0.5f),
+                sizeDp = 24.dp
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Medium,
+                color = if (enabled) palette.textPrimary else palette.textSecondary,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+// MARK: - Tab 3: Settings (Grouped Native List — Zero Visual Noise)
+
+@Composable
+private fun SettingsTabScreen(
+    ui: NearlaneUiState,
+    onOpenPairing: () -> Unit,
+    onOpenJoinPairing: () -> Unit,
+    onRefresh: () -> Unit,
+    onCheckUpdates: () -> Unit,
+    onOpenUrl: (String) -> Unit
+) {
+    val palette = LocalNearlanePalette.current
+    val upd = ui.updateInfo
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp)
+    ) {
+        // Group 1: My Fleet & Pairing
+        item {
+            SettingsGroup(title = "自有设备与配对") {
+                SettingsRow(
+                    title = "已配对自有设备",
+                    subtitle = "${ui.fleetCount} 台 · ECDSA P-256 免确认直传"
+                )
+                HorizontalDivider(modifier = Modifier.padding(start = 16.dp), thickness = 0.5.dp, color = palette.divider)
+                SettingsRow(
+                    title = "生成配对链接",
+                    subtitle = "开启 120 秒配对窗口，供电脑或其他手机加入",
+                    showChevron = true,
+                    onClick = onOpenPairing
+                )
+                HorizontalDivider(modifier = Modifier.padding(start = 16.dp), thickness = 0.5.dp, color = palette.divider)
+                SettingsRow(
+                    title = "加入已有配对",
+                    subtitle = "粘贴对方的 nearlane://pair?... 链接",
+                    showChevron = true,
+                    onClick = onOpenJoinPairing
+                )
+            }
+        }
+
+        // Group 2: Storage & Network
+        item {
+            SettingsGroup(title = "存储与传输") {
+                SettingsRow(
+                    title = "接收保存位置",
+                    subtitle = "系统「下载/Nearlane」，照片与视频自动同步至相册"
+                )
+                HorizontalDivider(modifier = Modifier.padding(start = 16.dp), thickness = 0.5.dp, color = palette.divider)
+                SettingsRow(
+                    title = "传输通道",
+                    subtitle = if (ui.running) "QUIC mTLS 1.3 · UDP ${ui.listenPort} · 零公网连接" else "引擎未运行"
+                )
+                HorizontalDivider(modifier = Modifier.padding(start = 16.dp), thickness = 0.5.dp, color = palette.divider)
+                SettingsRow(
+                    title = "刷新本地引擎与发现",
+                    subtitle = "重新广播 mDNS 并同步已接收文件",
+                    showChevron = true,
+                    onClick = onRefresh
+                )
+            }
+        }
+
+        // Group 3: About & Updates
+        item {
+            SettingsGroup(title = "关于与更新") {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Surface(
+                        modifier = Modifier.size(42.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        color = palette.accent
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            NearDockLogoMark(Color.White, Modifier.size(26.dp))
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Nearlane", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                        Text("v${upd.currentVersion} · 零账号离线近场直传", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+                    }
+                }
+                HorizontalDivider(modifier = Modifier.padding(start = 16.dp), thickness = 0.5.dp, color = palette.divider)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = !upd.checking) { onCheckUpdates() }
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = if (upd.checking) "正在检查更新…" else stringResource(R.string.action_check_updates),
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.textPrimary
+                        )
+                        if (upd.message.isNotEmpty()) {
+                            Text(
+                                text = upd.message,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (upd.hasUpdate) palette.accent else palette.textSecondary
+                            )
+                        }
+                    }
+                    when {
+                        upd.checking -> CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = palette.accent)
+                        upd.hasUpdate && upd.downloadUrl.isNotEmpty() -> {
+                            Button(
+                                onClick = { onOpenUrl(upd.downloadUrl) },
+                                shape = CircleShape,
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                                modifier = Modifier.height(32.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.accent)
+                            ) {
+                                Text("下载 APK", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        upd.checked -> {
+                            TextButton(onClick = { onOpenUrl(upd.releaseUrl) }) {
+                                Text("Release", color = palette.accent)
+                            }
+                        }
+                        else -> SmallVectorIcon(SmallIconKind.CHEVRON, palette.textSecondary, 16.dp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsGroup(title: String, content: @Composable ColumnScope.() -> Unit) {
+    val palette = LocalNearlanePalette.current
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = palette.textSecondary,
+            modifier = Modifier.padding(start = 6.dp)
+        )
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = palette.surface,
+            border = BorderStroke(0.5.dp, palette.divider)
+        ) {
+            Column(modifier = Modifier.fillMaxWidth(), content = content)
+        }
+    }
+}
+
+@Composable
+private fun SettingsRow(
+    title: String,
+    subtitle: String,
+    showChevron: Boolean = false,
+    onClick: (() -> Unit)? = null
+) {
+    val palette = LocalNearlanePalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+            Text(subtitle, style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+        }
+        if (showChevron) {
+            SmallVectorIcon(SmallIconKind.CHEVRON, palette.textSecondary, 16.dp)
+        }
+    }
+}
+
+// MARK: - Global Overlays: Floating Transfer Pill & Focused Modal Dialogs
+
+@Composable
+private fun FloatingTransferPill(
+    transfer: ActiveTransferUiModel,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalNearlanePalette.current
+    val isFailed = transfer.status == "failed"
+    val isDone = transfer.status == "completed"
+    val pct = if (transfer.totalBytes > 0L) {
+        (transfer.bytesTransferred.toFloat() / transfer.totalBytes.toFloat()).coerceIn(0f, 1f)
+    } else if (isDone) 1f else 0f
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        shape = RoundedCornerShape(16.dp),
+        color = if (isFailed) palette.dangerSoft else palette.surface,
+        border = BorderStroke(
+            1.dp,
+            when {
+                isFailed -> palette.danger.copy(alpha = 0.5f)
+                isDone -> palette.online.copy(alpha = 0.5f)
+                else -> palette.accent.copy(alpha = 0.4f)
+            }
+        ),
+        shadowElevation = 4.dp
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "${if (transfer.direction == "send") "发送至" else "接收自"} ${transfer.peerName}",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textPrimary,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val rightMeta = when {
+                    isFailed -> "失败"
+                    isDone -> "已完成"
+                    transfer.speedBytesPerSec > 0L -> "${formatBytes(transfer.speedBytesPerSec)}/s"
+                    else -> transfer.status
+                }
+                Text(
+                    text = rightMeta,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = when {
+                        isFailed -> palette.danger
+                        isDone -> palette.online
+                        else -> palette.accent
+                    }
+                )
+                if (!transfer.isActive) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onDismiss),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        SmallVectorIcon(SmallIconKind.CLOSE, palette.textSecondary, 14.dp)
+                    }
+                }
+            }
+
+            if (transfer.isActive || isDone) {
+                LinearProgressIndicator(
+                    progress = { pct },
+                    modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
+                    color = if (isDone) palette.online else palette.accent,
+                    trackColor = palette.surfaceElevated
+                )
+            }
+            if (!transfer.errorMessage.isNullOrBlank()) {
+                Text(
+                    text = transfer.errorMessage,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.danger,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GuestApprovalModal(
+    offer: GuestOfferUiModel,
+    onAccept: () -> Unit,
+    onDecline: () -> Unit
+) {
+    val palette = LocalNearlanePalette.current
+    AlertDialog(
+        onDismissRequest = {},
+        containerColor = palette.surface,
+        shape = RoundedCornerShape(24.dp),
+        title = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "收到传输请求",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+                Surface(
+                    shape = CircleShape,
+                    color = palette.accentSoft
+                ) {
+                    Text(
+                        text = "SAS  ${formatSasCode(offer.sasCode)}",
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp,
+                        color = palette.accent
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "来自 ${offer.peerName}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textPrimary
+                )
+                Text(
+                    text = "${offer.totalEntries} 项 · ${formatBytes(offer.totalBytes)}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = palette.textSecondary
+                )
+                if (offer.fileNames.isNotEmpty()) {
+                    Text(
+                        text = offer.fileNames.joinToString("、"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary,
+                        textAlign = TextAlign.Center,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onAccept,
+                shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accent)
+            ) {
+                Text(stringResource(R.string.guest_accept), fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = {
+            OutlinedButton(
+                onClick = onDecline,
+                shape = CircleShape,
+                border = BorderStroke(0.8.dp, palette.divider)
+            ) {
+                Text(stringResource(R.string.guest_decline), color = palette.textPrimary)
+            }
+        }
+    )
+}
+
+@Composable
+private fun TextComposerDialog(
+    peers: List<PeerUiModel>,
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    onStage: (String) -> Unit,
+    onSendDirect: (PeerUiModel, String) -> Unit
+) {
+    val palette = LocalNearlanePalette.current
+    val context = LocalContext.current
+    var draft by remember { mutableStateOf("") }
+    val firstPeer = peers.firstOrNull()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.surface,
+        shape = RoundedCornerShape(22.dp),
+        title = { Text("发送文本", fontWeight = FontWeight.Bold, color = palette.textPrimary) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    placeholder = { Text("输入文字、代码片段或链接…") },
+                    minLines = 4,
+                    maxLines = 8,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                TextButton(
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                        if (clip.isNotBlank()) draft = clip
+                    }
+                ) {
+                    Text("粘贴剪贴板", color = palette.accent)
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    enabled = draft.isNotBlank(),
+                    shape = CircleShape,
+                    onClick = { onStage(draft) }
+                ) {
+                    Text("加入队列")
+                }
+                if (firstPeer != null) {
+                    Button(
+                        enabled = !busy && draft.isNotBlank(),
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
+                        onClick = { onSendDirect(firstPeer, draft.trim()) }
+                    ) {
+                        Text("发给 ${firstPeer.name.take(8)}")
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消", color = palette.textSecondary)
+            }
+        }
+    )
+}
+
+@Composable
+private fun ManualTargetDialog(
+    initialAddr: String,
+    stagedCount: Int,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    val palette = LocalNearlanePalette.current
+    var addr by remember { mutableStateOf(initialAddr) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.surface,
+        shape = RoundedCornerShape(22.dp),
+        title = { Text("手动输入目标地址", fontWeight = FontWeight.Bold, color = palette.textPrimary) },
+        text = {
+            OutlinedTextField(
+                value = addr,
+                onValueChange = { addr = it },
+                placeholder = { Text("如 192.168.40.214:53318") },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+        },
+        confirmButton = {
+            Button(
+                enabled = addr.trim().contains(':'),
+                shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
+                onClick = { onConfirm(addr.trim()) }
+            ) {
+                Text(if (stagedCount > 0) "发送 ($stagedCount 项)" else "选择文件发送")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消", color = palette.textSecondary)
+            }
+        }
+    )
+}
+
+@Composable
+private fun PairOpenDialog(
+    pairingUri: String,
+    onCopy: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalNearlanePalette.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.surface,
+        shape = RoundedCornerShape(22.dp),
+        title = { Text("生成配对链接（120s）", fontWeight = FontWeight.Bold, color = palette.textPrimary) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "在另一台设备的 Nearlane「设置 → 加入配对」中粘贴下方链接，完成后互传免确认：",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.textSecondary
+                )
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = palette.surfaceElevated
+                ) {
+                    Text(
+                        text = pairingUri.ifEmpty { "正在生成配对链接…" },
+                        modifier = Modifier.padding(12.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = palette.textPrimary
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = pairingUri.isNotEmpty(),
+                shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
+                onClick = { onCopy(pairingUri) }
+            ) {
+                Text("复制链接")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭", color = palette.textSecondary)
+            }
+        }
+    )
+}
+
+@Composable
+private fun PairJoinDialog(
+    busy: Boolean,
+    onJoin: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalNearlanePalette.current
+    var uri by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.surface,
+        shape = RoundedCornerShape(22.dp),
+        title = { Text("加入自有设备配对", fontWeight = FontWeight.Bold, color = palette.textPrimary) },
+        text = {
+            OutlinedTextField(
+                value = uri,
+                onValueChange = { uri = it },
+                placeholder = { Text("粘贴 nearlane://pair?... 链接") },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+        },
+        confirmButton = {
+            Button(
+                enabled = !busy && uri.trim().startsWith("nearlane://"),
+                shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
+                onClick = { onJoin(uri.trim()) }
+            ) {
+                Text("加入配对")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消", color = palette.textSecondary)
+            }
+        }
+    )
 }
