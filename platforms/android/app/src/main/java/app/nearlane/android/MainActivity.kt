@@ -276,8 +276,8 @@ class MainActivity : ComponentActivity() {
                         },
                         onCheckUpdates = {
                             val ver = runCatching {
-                                packageManager.getPackageInfo(packageName, 0).versionName ?: "0.1.1"
-                            }.getOrDefault("0.1.1")
+                                packageManager.getPackageInfo(packageName, 0).versionName ?: "0.1.2"
+                            }.getOrDefault("0.1.2")
                             ioExecutor.execute { NearlaneRuntime.checkForUpdatesManual(ver) }
                         },
                         onOpenUrl = { url ->

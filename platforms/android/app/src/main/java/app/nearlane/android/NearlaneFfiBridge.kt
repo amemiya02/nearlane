@@ -78,7 +78,7 @@ data class UpdateInfoUi(
     val checking: Boolean = false,
     val checked: Boolean = false,
     val hasUpdate: Boolean = false,
-    val currentVersion: String = "0.1.1",
+    val currentVersion: String = "0.1.2",
     val latestVersion: String = "",
     val releaseUrl: String = "https://github.com/amemiya02/nearlane/releases/latest",
     val downloadUrl: String = "",
