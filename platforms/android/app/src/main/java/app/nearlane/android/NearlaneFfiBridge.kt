@@ -589,7 +589,11 @@ object NearlaneRuntime {
     private fun exportFileToPublicMediaStore(context: Context, file: File, relPath: String): Boolean {
         if (!file.isFile) return false
         val ext = file.extension.lowercase()
-        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+        val mime = if (ext == "apk") {
+            "application/vnd.android.package-archive"
+        } else {
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+        }
         val isImage = mime.startsWith("image/")
         val isVideo = mime.startsWith("video/")
         val parentRel = relPath.substringBeforeLast('/', "").trim('/')
@@ -623,7 +627,15 @@ object NearlaneRuntime {
         }
         val resolver = context.contentResolver
         return runCatching {
-            val uri = resolver.insert(collection, values) ?: return false
+            val uri = resolver.insert(collection, values)
+                ?: if (ext == "apk") {
+                    // Fallback on OEM ROMs whose MediaStore rejects package-archive MIME inserts
+                    values.put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+                    resolver.insert(collection, values)
+                } else {
+                    null
+                }
+                ?: return false
             try {
                 resolver.openOutputStream(uri)?.use { out ->
                     file.inputStream().use { input ->

@@ -11,6 +11,8 @@
     <!-- §4.3: MUST use connectedDevice, NEVER dataSync (which has a 6h/day cap since Android 15) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Allow user to tap received .apk files directly to launch the system package installer -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:allowBackup="false"

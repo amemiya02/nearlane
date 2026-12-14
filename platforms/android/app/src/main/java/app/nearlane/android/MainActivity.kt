@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.webkit.MimeTypeMap
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -138,11 +139,26 @@ class MainActivity : ComponentActivity() {
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val stagedEntries = mutableStateListOf<AndroidStagedEntry>()
     private val requestedTab = mutableStateOf(MobileTab.RECEIVE)
+    private var pendingInstallApkPath: String? = null
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
         ensureServiceStarted()
+    }
+
+    private val unknownSourcesLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val apkPath = pendingInstallApkPath
+        pendingInstallApkPath = null
+        if (!apkPath.isNullOrBlank()) {
+            if (packageManager.canRequestPackageInstalls()) {
+                openOrShareReceivedFile(apkPath, shareOnly = false)
+            } else {
+                NearlaneRuntime.setBanner("未授予「安装未知应用」权限，已同步至「下载/Nearlane」")
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -531,27 +547,69 @@ class MainActivity : ComponentActivity() {
             NearlaneRuntime.setBanner("文件不存在或已被移除")
             return
         }
+        val ext = file.extension.lowercase()
+        val isApk = ext == "apk"
+        val mime = if (isApk) {
+            "application/vnd.android.package-archive"
+        } else {
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+        }
+
+        if (!shareOnly && isApk && !packageManager.canRequestPackageInstalls()) {
+            pendingInstallApkPath = filePath
+            NearlaneRuntime.setBanner("请开启「允许安装未知应用」后返回，将自动打开安装")
+            val settingsIntent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName")
+            )
+            runCatching {
+                unknownSourcesLauncher.launch(settingsIntent)
+            }.onFailure {
+                pendingInstallApkPath = null
+                NearlaneRuntime.setBanner("无法跳转系统授权页，请前往「下载/Nearlane」手动安装")
+            }
+            return
+        }
+
         val uri = runCatching {
             FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
-        }.getOrNull() ?: return
-        val ext = file.extension.lowercase()
-        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
-        val intent = if (shareOnly) {
-            Intent(Intent.ACTION_SEND).apply {
+        }.getOrNull()
+        if (uri == null) {
+            NearlaneRuntime.setBanner("无法生成文件访问链接，请前往「下载/Nearlane」打开")
+            return
+        }
+
+        if (shareOnly) {
+            val intent = Intent(Intent.ACTION_SEND).apply {
                 type = mime
                 putExtra(Intent.EXTRA_STREAM, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-        } else {
-            Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, mime)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            runCatching {
+                startActivity(Intent.createChooser(intent, file.name))
+            }.onFailure {
+                NearlaneRuntime.setBanner("未找到可分享此文件的应用，已同步至「下载/Nearlane」")
             }
+            return
+        }
+
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         runCatching {
-            startActivity(Intent.createChooser(intent, file.name))
+            // Launch system PackageInstaller or default viewer directly (Chooser breaks APK install on Android 11+)
+            startActivity(viewIntent)
         }.onFailure {
-            NearlaneRuntime.setBanner("未找到可打开此文件的应用，已同步至「下载/Nearlane」")
+            if (isApk) {
+                NearlaneRuntime.setBanner("拉起安装器失败，请前往「下载/Nearlane」点击安装")
+            } else {
+                runCatching {
+                    startActivity(Intent.createChooser(viewIntent, file.name))
+                }.onFailure {
+                    NearlaneRuntime.setBanner("未找到可打开此文件的应用，已同步至「下载/Nearlane」")
+                }
+            }
         }
     }
 
@@ -1514,6 +1572,20 @@ private fun ReceiveTabScreen(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = palette.textSecondary
                                     )
+                                }
+                                if (rf.name.endsWith(".apk", ignoreCase = true)) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = palette.accentSoft
+                                    ) {
+                                        Text(
+                                            text = "安装",
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.accent
+                                        )
+                                    }
                                 }
                                 IconButton(
                                     onClick = { onShareReceivedFile(rf.absolutePath) },
