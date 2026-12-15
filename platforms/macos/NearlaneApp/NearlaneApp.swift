@@ -296,7 +296,9 @@ final class NearlaneViewModel: ObservableObject {
     private let ipc = NearlaneIPCClient.shared
     private var managedDaemon: Process?
     private var pollTask: Task<Void, Never>?
+    private var bannerAutoClearTask: Task<Void, Never>?
     private var lifecycleStarted = false
+    private var hasCompletedInitialPoll = false
     private var notifiedTransferStates: [String: String] = [:]
 
     var receiveDirectoryURL: URL {
@@ -458,9 +460,29 @@ final class NearlaneViewModel: ObservableObject {
         return proc
     }
 
-    func setBanner(_ message: String, kind: BannerKind = .info) {
+    func setBanner(_ message: String, kind: BannerKind = .info, autoDismissAfter: Duration? = nil) {
+        self.bannerAutoClearTask?.cancel()
+        self.bannerAutoClearTask = nil
         self.bannerMessage = message
         self.bannerKind = kind
+
+        let delay: Duration? = autoDismissAfter ?? {
+            switch kind {
+            case .success: return .seconds(4)
+            case .info: return .seconds(6)
+            case .warning, .error: return nil
+            }
+        }()
+        if let delay {
+            self.bannerAutoClearTask = Task { [weak self] in
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self, self.bannerMessage == message else { return }
+                    self.bannerMessage = nil
+                }
+            }
+        }
     }
 
     func refreshAll(silentDisconnect: Bool = true) {
@@ -495,10 +517,15 @@ final class NearlaneViewModel: ObservableObject {
                 self.recentTexts = texts
                 self.activeTransfers = transfers
                 self.doctor = doc
+                let initialPoll = !self.hasCompletedInitialPoll
+                self.hasCompletedInitialPoll = true
                 for t in transfers {
                     let prev = self.notifiedTransferStates[t.transfer_id_hex]
                     if prev != t.status {
                         self.notifiedTransferStates[t.transfer_id_hex] = t.status
+                        if initialPoll && !t.isActive {
+                            continue
+                        }
                         if t.status == "failed" {
                             let dirLabel = t.direction == "pair"
                                 ? tr("Pair with", "配对")
@@ -514,14 +541,27 @@ final class NearlaneViewModel: ObservableObject {
                                     : tr("Transfer failed (\(dirLabel) \(t.peer_name)): \(errDetail)", "传输失败（\(dirLabel) \(t.peer_name)）：\(errDetail)"),
                                 kind: isUserDeclined ? .warning : .error
                             )
-                        } else if t.status == "completed" && t.direction == "receive" && prev != nil {
+                        } else if t.status == "completed" && t.direction == "receive" {
                             let label = t.item_names.isEmpty ? "\(t.total_entries)" : t.item_names.joined(separator: ", ")
                             self.setBanner(
                                 tr("Received \(label) (\(formatBinaryBytes(t.total_bytes))) from \(t.peer_name).", "已接收来自 \(t.peer_name) 的 \(label)（\(formatBinaryBytes(t.total_bytes))）。"),
                                 kind: .success
                             )
+                        } else if t.status == "completed" && t.direction == "pair" {
+                            self.setBanner(
+                                tr("Paired \(t.peer_name) as My Fleet (auto-accept enabled).", "已将「\(t.peer_name)」设为自有设备，此后互传免弹窗自动接收。"),
+                                kind: .success
+                            )
                         }
                     }
+                }
+                // Clear stale transient "receiving…" banner if no active transfers remain
+                if !transfers.contains(where: \.isActive),
+                   self.bannerKind == .info,
+                   let msg = self.bannerMessage,
+                   (msg.contains("正在接收") || msg.localizedCaseInsensitiveContains("receiving…")) {
+                    self.bannerAutoClearTask?.cancel()
+                    self.bannerMessage = nil
                 }
                 if self.bannerKind == .error && (self.bannerMessage?.contains("nearlaned") == true || self.bannerMessage?.contains("引擎") == true) {
                     self.bannerMessage = nil
@@ -1416,11 +1456,18 @@ struct DevicesView: View {
     }
 
     private var inlineGuestOffersCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let allPairing = !model.guestOffers.isEmpty && model.guestOffers.allSatisfy { $0.is_pairing_request == true }
+        let anyPairing = model.guestOffers.contains { $0.is_pairing_request == true }
+        let cardTitle = allPairing
+            ? tr("Fleet Pairing Request", "待确认的自有设备配对")
+            : (anyPairing ? tr("Pending Confirmation", "待确认的传入请求") : tr("Incoming Guest Transfer", "待确认的传入传输"))
+        let cardIcon = allPairing ? "checkmark.shield.fill" : "person.wave.2.fill"
+
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label(tr("Incoming Guest Transfer", "待确认的传入传输"), systemImage: "person.wave.2.fill")
+                Label(cardTitle, systemImage: cardIcon)
                     .font(.headline)
-                    .foregroundStyle(Color.nearlaneVermilion)
+                    .foregroundStyle(allPairing ? Color.green : Color.nearlaneVermilion)
                 Spacer()
                 Text(tr("\(model.guestOffers.count) pending", "\(model.guestOffers.count) 项待确认"))
                     .font(.caption)
@@ -2015,31 +2062,37 @@ struct GuestOffersView: View {
                             .background(Color.nearlaneVermilion.opacity(0.16), in: Capsule())
                             .foregroundStyle(Color.nearlaneVermilion)
                     }
-                    Text(tr("Compare this 6-digit verification code on both devices before accepting.", "接受前请在两台设备上核对 6 位比对码是否一致，以防局域网中间人攻击。"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    if offer.has_executable {
-                        Label(tr("Contains executable file — macOS quarantine attribute will be strictly enforced.", "包含可执行文件，落盘后将强制保留系统隔离标记。"), systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                            .font(.caption.bold())
-                    }
-                    ForEach(offer.top_level_names, id: \.self) { rawName in
-                        let safe = sanitizeDisplayFilename(rawName)
-                        let url = URL(fileURLWithPath: safe)
-                        HStack {
-                            Text(url.deletingPathExtension().lastPathComponent)
-                            if !url.pathExtension.isEmpty {
-                                Text(".\(url.pathExtension)")
-                                    .font(.caption.monospaced().bold())
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.orange.opacity(0.2), in: Capsule())
+                    if offer.is_pairing_request == true {
+                        Text(tr("Confirm this 6-digit SAS code matches on both devices to pair as My Fleet (future transfers auto-accept without prompting).", "请核对双方 6 位验证码一致，确认后互为「自有设备」，此后互传文件与文本将免弹窗自动接收。"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(tr("Compare this 6-digit verification code on both devices before accepting.", "接受前请在两台设备上核对 6 位比对码是否一致，以防局域网中间人攻击。"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if offer.has_executable {
+                            Label(tr("Contains executable file — macOS quarantine attribute will be strictly enforced.", "包含可执行文件，落盘后将强制保留系统隔离标记。"), systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                                .font(.caption.bold())
+                        }
+                        ForEach(offer.top_level_names, id: \.self) { rawName in
+                            let safe = sanitizeDisplayFilename(rawName)
+                            let url = URL(fileURLWithPath: safe)
+                            HStack {
+                                Text(url.deletingPathExtension().lastPathComponent)
+                                if !url.pathExtension.isEmpty {
+                                    Text(".\(url.pathExtension)")
+                                        .font(.caption.monospaced().bold())
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.orange.opacity(0.2), in: Capsule())
+                                }
                             }
                         }
+                        Text("\(offer.total_entries) \(tr("items", "项")) · \(formatBinaryBytes(offer.total_bytes))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    Text("\(offer.total_entries) \(tr("items", "项")) · \(formatBinaryBytes(offer.total_bytes))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                     HStack(spacing: 10) {
                         Button(offer.is_pairing_request == true ? tr("Confirm Pair", "确认配对") : tr("Accept", "接受")) {
                             model.respondGuest(offerID: offer.offer_id, accept: true, block: false, isPairing: offer.is_pairing_request == true)

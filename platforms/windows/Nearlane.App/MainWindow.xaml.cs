@@ -77,11 +77,13 @@ public sealed partial class MainWindow : Window
     private readonly List<PeerInfo> _peers = [];
     private readonly Dictionary<string, string> _notifiedTransferStates = [];
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _pollTimer;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _bannerDismissTimer;
     private Process? _managedDaemon;
     private string _primaryLanAddress = "";
     private bool _suppressVisibilityEvent;
     private bool _refreshInFlight;
     private bool _hasActiveTransfers;
+    private bool _hasCompletedInitialTransfersPoll;
 
     public MainWindow()
     {
@@ -103,6 +105,10 @@ public sealed partial class MainWindow : Window
         _pollTimer = DispatcherQueue.CreateTimer();
         _pollTimer.Interval = TimeSpan.FromSeconds(2.0);
         _pollTimer.Tick += async (_, _) => await RefreshAllAsync();
+
+        _bannerDismissTimer = DispatcherQueue.CreateTimer();
+        _bannerDismissTimer.IsRepeating = false;
+        _bannerDismissTimer.Tick += (_, _) => FeedbackBar.IsOpen = false;
 
         _ = InitializeLifecycleAsync();
     }
@@ -325,9 +331,17 @@ public sealed partial class MainWindow : Window
 
     private void ShowBanner(string message, InfoBarSeverity severity = InfoBarSeverity.Informational)
     {
+        _bannerDismissTimer.Stop();
         FeedbackBar.Message = message;
         FeedbackBar.Severity = severity;
         FeedbackBar.IsOpen = true;
+        if (severity is InfoBarSeverity.Success or InfoBarSeverity.Informational)
+        {
+            _bannerDismissTimer.Interval = severity == InfoBarSeverity.Success
+                ? TimeSpan.FromSeconds(4.0)
+                : TimeSpan.FromSeconds(6.0);
+            _bannerDismissTimer.Start();
+        }
     }
 
     private void UpdatePollCadence(bool fast)
@@ -475,7 +489,9 @@ public sealed partial class MainWindow : Window
         UpdatePollCadence(_hasActiveTransfers);
 
         // Surface automatic InfoBar notifications on newly failed transfers (both send & receive)
-        // and newly completed incoming receives.
+        // and newly completed incoming receives / pairings.
+        var initialPoll = !_hasCompletedInitialTransfersPoll;
+        _hasCompletedInitialTransfersPoll = true;
         foreach (var t in items)
         {
             if (string.IsNullOrEmpty(t.TransferIdHex)) continue;
@@ -483,24 +499,37 @@ public sealed partial class MainWindow : Window
             if (prev != t.Status)
             {
                 _notifiedTransferStates[t.TransferIdHex] = t.Status;
+                if (initialPoll && !IsActiveTransferStatus(t.Status)) continue;
                 if (t.Status == "failed")
                 {
-                    var dirText = t.Direction == "send" ? "Send to / 发送至" : "Receive from / 接收自";
+                    var dirText = t.Direction == "pair"
+                        ? "Pair with / 配对"
+                        : (t.Direction == "send" ? "Send to / 发送至" : "Receive from / 接收自");
                     var errText = string.IsNullOrWhiteSpace(t.ErrorMessage) ? "Connection lost / 连接已断开" : t.ErrorMessage;
                     var isDeclined = errText.Contains("declined", StringComparison.OrdinalIgnoreCase)
                         || errText.Contains("拒绝", StringComparison.Ordinal)
                         || errText.Contains("cancel", StringComparison.OrdinalIgnoreCase)
                         || errText.Contains("取消", StringComparison.Ordinal);
                     ShowBanner(
-                        $"Transfer {(isDeclined ? "cancelled" : "failed")} ({dirText} {t.PeerName}): {errText}",
+                        $"{(isDeclined ? "Cancelled" : "Failed")} ({dirText} {t.PeerName}): {errText}",
                         isDeclined ? InfoBarSeverity.Warning : InfoBarSeverity.Error);
                 }
-                else if (t.Status == "completed" && t.Direction == "receive" && prev is not null)
+                else if (t.Status == "completed" && t.Direction == "receive")
                 {
                     var label = t.ItemNames.Count > 0 ? string.Join(", ", t.ItemNames) : $"{t.TotalEntries} item(s)";
                     ShowBanner($"Received {label} ({FormatBytes(t.TotalBytes)}) from {t.PeerName} — saved to Downloads\\Nearlane.", InfoBarSeverity.Success);
                 }
+                else if (t.Status == "completed" && t.Direction == "pair")
+                {
+                    ShowBanner($"Paired with {t.PeerName} as My Fleet! / 已将「{t.PeerName}」设为自有设备（互传免确认）。", InfoBarSeverity.Success);
+                }
             }
+        }
+        if (activeCount == 0 && FeedbackBar.IsOpen && FeedbackBar.Severity == InfoBarSeverity.Informational
+            && (FeedbackBar.Message.Contains("Receiving…", StringComparison.OrdinalIgnoreCase) || FeedbackBar.Message.Contains("正在接收", StringComparison.Ordinal)))
+        {
+            _bannerDismissTimer.Stop();
+            FeedbackBar.IsOpen = false;
         }
 
         TransfersPanel.Visibility = items.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -532,6 +561,7 @@ public sealed partial class MainWindow : Window
             var isActive = IsActiveTransferStatus(t.Status);
             var isFailed = t.Status == "failed";
             var isCompleted = t.Status == "completed";
+            var isPair = t.Direction == "pair";
             var isSend = t.Direction == "send";
 
             var cardStack = new StackPanel { Spacing = 8, Padding = new Thickness(14, 12, 14, 12) };
@@ -550,22 +580,24 @@ public sealed partial class MainWindow : Window
                     : Windows.UI.Color.FromArgb(255, 217, 59, 24);
             var icon = new FontIcon
             {
-                Glyph = isSend ? "\uE898" : "\uE896",
+                Glyph = isPair ? "\uEA18" : (isSend ? "\uE898" : "\uE896"),
                 FontSize = 18,
                 Foreground = new SolidColorBrush(iconColor),
                 VerticalAlignment = VerticalAlignment.Center
             };
             topGrid.Children.Add(icon);
 
-            var dirHeading = (isSend, isActive, isCompleted) switch
-            {
-                (true, true, _) => $"Sending → {t.PeerName}",
-                (false, true, _) => $"Receiving ← {t.PeerName}",
-                (true, false, true) => $"Sent → {t.PeerName}",
-                (false, false, true) => $"Received ← {t.PeerName}",
-                (true, false, false) => $"Send → {t.PeerName}",
-                (false, false, false) => $"Receive ← {t.PeerName}"
-            };
+            var dirHeading = isPair
+                ? (isCompleted ? $"Paired ↔ {t.PeerName}" : $"Pairing ↔ {t.PeerName}")
+                : (isSend, isActive, isCompleted) switch
+                {
+                    (true, true, _) => $"Sending → {t.PeerName}",
+                    (false, true, _) => $"Receiving ← {t.PeerName}",
+                    (true, false, true) => $"Sent → {t.PeerName}",
+                    (false, false, true) => $"Received ← {t.PeerName}",
+                    (true, false, false) => $"Send → {t.PeerName}",
+                    (false, false, false) => $"Receive ← {t.PeerName}"
+                };
             var titlePanel = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
             titlePanel.Children.Add(new TextBlock
             {
@@ -610,7 +642,7 @@ public sealed partial class MainWindow : Window
             if (!isActive)
             {
                 var actionRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
-                if (isCompleted && !isSend)
+                if (isCompleted && !isSend && !isPair)
                 {
                     var openBtn = new Button { Content = "Open Folder / 打开" };
                     openBtn.Click += (_, _) => OpenReceiveFolder();
@@ -777,7 +809,7 @@ public sealed partial class MainWindow : Window
                     offer.IsPairingRequest
                         ? $"Paired with {offer.PeerName} as My Fleet! / 已确认与 {offer.PeerName} 配对为自有设备！"
                         : $"Accepted transfer from {offer.PeerName}. Receiving… / 已接受传输，正在接收…",
-                    InfoBarSeverity.Success);
+                    offer.IsPairingRequest ? InfoBarSeverity.Success : InfoBarSeverity.Informational);
                 await RefreshAllAsync();
             };
             var declineBtn = new Button { Content = "Decline / 拒绝" };
@@ -790,7 +822,9 @@ public sealed partial class MainWindow : Window
                     w.WriteBoolean("block_peer", false);
                 });
                 await Task.Run(() => NearlaneIpcNative.CallJson(req));
-                ShowBanner($"Declined transfer from {offer.PeerName}.");
+                ShowBanner(offer.IsPairingRequest
+                    ? $"Declined pairing request from {offer.PeerName}. / 已拒绝配对请求。"
+                    : $"Declined transfer from {offer.PeerName}. / 已拒绝传入传输。");
                 await RefreshAllAsync();
             };
             btns.Children.Add(acceptBtn);

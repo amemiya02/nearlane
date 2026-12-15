@@ -127,11 +127,19 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     },
-                    onRespondGuest = { offerId, accept, block ->
+                    onRespondGuest = { offerId, accept, block, isPairing ->
                         ioExecutor.execute {
                             val h = NearlaneRuntime.nativeHandle
                             if (h != 0L) {
                                 NearlaneFfiBridge.nativeGuestRespond(h, offerId, accept, block)
+                                NearlaneRuntime.setBanner(
+                                    when {
+                                        isPairing && accept -> "已确认配对为自有设备（互传免弹窗）"
+                                        isPairing -> "已拒绝配对请求"
+                                        accept -> "已接受，正在保存至「下载/Nearlane」"
+                                        else -> "已拒绝该传入传输"
+                                    }
+                                )
                                 NearlaneRuntime.refreshAndSyncReceived(applicationContext)
                             }
                         }

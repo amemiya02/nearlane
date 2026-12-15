@@ -1258,7 +1258,13 @@ fn build_ui(app: &adw::Application) {
                             card.add_css_class("card");
 
                             let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                            let arrow = if t.direction == "send" { "→" } else { "←" };
+                            let arrow = if t.direction == "pair" {
+                                "⇄"
+                            } else if t.direction == "send" {
+                                "→"
+                            } else {
+                                "←"
+                            };
                             let head = gtk4::Label::new(Some(&format!(
                                 "{arrow} {} · [{}]",
                                 t.peer_name, t.status
@@ -1420,11 +1426,19 @@ fn build_ui(app: &adw::Application) {
                                         });
                                     }
                                     let _ = tx_c.send(UiUpdate::Banner(
-                                        tr(
-                                            locale,
-                                            "Accepted incoming transfer — saving to ~/Downloads/Nearlane.",
-                                            "已接受传入传输，正在保存至 ~/Downloads/Nearlane。",
-                                        )
+                                        if is_pairing {
+                                            tr(
+                                                locale,
+                                                "Paired as My Fleet — future transfers auto-accept.",
+                                                "已确认配对为自有设备，此后互传免弹窗自动接收。",
+                                            )
+                                        } else {
+                                            tr(
+                                                locale,
+                                                "Accepted incoming transfer — saving to ~/Downloads/Nearlane.",
+                                                "已接受传入传输，正在保存至 ~/Downloads/Nearlane。",
+                                            )
+                                        }
                                         .to_string(),
                                     ));
                                     trigger_refresh(ep_c, tx_c);
@@ -1455,6 +1469,14 @@ fn build_ui(app: &adw::Application) {
                                             }
                                         });
                                     }
+                                    let _ = tx_c.send(UiUpdate::Banner(
+                                        if is_pairing {
+                                            tr(locale, "Declined pairing request.", "已拒绝该配对请求。")
+                                        } else {
+                                            tr(locale, "Declined incoming transfer.", "已拒绝该传入传输。")
+                                        }
+                                        .to_string(),
+                                    ));
                                     trigger_refresh(ep_c, tx_c);
                                 });
                             });

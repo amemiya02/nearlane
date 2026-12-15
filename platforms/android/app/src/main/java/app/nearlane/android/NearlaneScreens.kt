@@ -76,7 +76,7 @@ fun NearlaneAppRoot(
     onOpenReceivedFile: (String) -> Unit,
     onShareReceivedFile: (String) -> Unit,
     onSetVisibility: (String) -> Unit,
-    onRespondGuest: (String, Boolean, Boolean) -> Unit,
+    onRespondGuest: (String, Boolean, Boolean, Boolean) -> Unit,
     onOpenPairing: () -> Unit,
     onJoinPairing: (String) -> Unit,
     onPairPeer: (PeerUiModel) -> Unit,
@@ -180,8 +180,8 @@ fun NearlaneAppRoot(
     if (pendingOffer != null) {
         SasApprovalBottomSheet(
             offer = pendingOffer,
-            onAccept = { onRespondGuest(pendingOffer.offerId, true, false) },
-            onDecline = { onRespondGuest(pendingOffer.offerId, false, false) }
+            onAccept = { onRespondGuest(pendingOffer.offerId, true, false, pendingOffer.isPairingRequest) },
+            onDecline = { onRespondGuest(pendingOffer.offerId, false, false, pendingOffer.isPairingRequest) }
         )
     }
 
