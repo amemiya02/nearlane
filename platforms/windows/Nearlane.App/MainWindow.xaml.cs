@@ -487,7 +487,13 @@ public sealed partial class MainWindow : Window
                 {
                     var dirText = t.Direction == "send" ? "Send to / 发送至" : "Receive from / 接收自";
                     var errText = string.IsNullOrWhiteSpace(t.ErrorMessage) ? "Connection lost / 连接已断开" : t.ErrorMessage;
-                    ShowBanner($"Transfer failed ({dirText} {t.PeerName}): {errText}", InfoBarSeverity.Error);
+                    var isDeclined = errText.Contains("declined", StringComparison.OrdinalIgnoreCase)
+                        || errText.Contains("拒绝", StringComparison.Ordinal)
+                        || errText.Contains("cancel", StringComparison.OrdinalIgnoreCase)
+                        || errText.Contains("取消", StringComparison.Ordinal);
+                    ShowBanner(
+                        $"Transfer {(isDeclined ? "cancelled" : "failed")} ({dirText} {t.PeerName}): {errText}",
+                        isDeclined ? InfoBarSeverity.Warning : InfoBarSeverity.Error);
                 }
                 else if (t.Status == "completed" && t.Direction == "receive" && prev is not null)
                 {
@@ -881,7 +887,15 @@ public sealed partial class MainWindow : Window
                     var resp = await Task.Run(() => NearlaneIpcNative.CallJson(req));
                     if (resp.Contains("\"kind\":\"Error\"", StringComparison.Ordinal))
                     {
-                        ShowBanner($"Pairing failed: {ExtractIpcErrorMessage(resp)}", InfoBarSeverity.Error);
+                        var errText = ExtractIpcErrorMessage(resp);
+                        var isMild = errText.Contains("拒绝", StringComparison.Ordinal)
+                            || errText.Contains("取消", StringComparison.Ordinal)
+                            || errText.Contains("超时", StringComparison.Ordinal)
+                            || errText.Contains("declined", StringComparison.OrdinalIgnoreCase)
+                            || errText.Contains("rejected", StringComparison.OrdinalIgnoreCase);
+                        ShowBanner(
+                            $"Pairing failed: {errText}",
+                            isMild ? InfoBarSeverity.Warning : InfoBarSeverity.Error);
                     }
                     else
                     {

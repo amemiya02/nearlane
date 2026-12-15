@@ -211,7 +211,7 @@ enum SidebarSection: Hashable {
 }
 
 enum BannerKind {
-    case info, success, error
+    case info, success, warning, error
 }
 
 enum StagedSendPayload: Equatable {
@@ -500,11 +500,19 @@ final class NearlaneViewModel: ObservableObject {
                     if prev != t.status {
                         self.notifiedTransferStates[t.transfer_id_hex] = t.status
                         if t.status == "failed" {
-                            let dirLabel = t.direction == "send" ? tr("Send to", "发送至") : tr("Receive from", "接收自")
+                            let dirLabel = t.direction == "pair"
+                                ? tr("Pair with", "配对")
+                                : (t.direction == "send" ? tr("Send to", "发送至") : tr("Receive from", "接收自"))
                             let errDetail = t.error_message ?? tr("Connection lost", "连接已断开")
+                            let isUserDeclined = errDetail.localizedCaseInsensitiveContains("declined")
+                                || errDetail.contains("拒绝")
+                                || errDetail.localizedCaseInsensitiveContains("cancel")
+                                || errDetail.contains("取消")
                             self.setBanner(
-                                tr("Transfer failed (\(dirLabel) \(t.peer_name)): \(errDetail)", "传输失败（\(dirLabel) \(t.peer_name)）：\(errDetail)"),
-                                kind: .error
+                                isUserDeclined
+                                    ? "\(dirLabel) \(t.peer_name)：\(errDetail)"
+                                    : tr("Transfer failed (\(dirLabel) \(t.peer_name)): \(errDetail)", "传输失败（\(dirLabel) \(t.peer_name)）：\(errDetail)"),
+                                kind: isUserDeclined ? .warning : .error
                             )
                         } else if t.status == "completed" && t.direction == "receive" && prev != nil {
                             let label = t.item_names.isEmpty ? "\(t.total_entries)" : t.item_names.joined(separator: ", ")
@@ -614,14 +622,18 @@ final class NearlaneViewModel: ObservableObject {
                 }
             } catch {
                 await MainActor.run {
-                    self.setBanner(error.localizedDescription, kind: .error)
+                    let msg = error.localizedDescription
+                    let isMild = msg.contains("拒绝") || msg.contains("取消") || msg.contains("超时")
+                        || msg.localizedCaseInsensitiveContains("declined")
+                        || msg.localizedCaseInsensitiveContains("rejected")
+                    self.setBanner(msg, kind: isMild ? .warning : .error)
                     self.refreshAll()
                 }
             }
         }
     }
 
-    func respondGuest(offerID: String, accept: Bool, block: Bool) {
+    func respondGuest(offerID: String, accept: Bool, block: Bool, isPairing: Bool = false) {
         let ipc = self.ipc
         Task.detached {
             try? ipc.callVoid(
@@ -629,12 +641,21 @@ final class NearlaneViewModel: ObservableObject {
                 params: ["offer_id": offerID, "accept": accept, "block_peer": block]
             )
             await MainActor.run {
-                self.setBanner(
-                    accept
-                        ? tr("Accepted incoming transfer — receiving…", "已接受传入传输，正在接收…")
-                        : tr("Declined incoming transfer.", "已拒绝该传入传输。"),
-                    kind: .info
-                )
+                if isPairing {
+                    self.setBanner(
+                        accept
+                            ? tr("Paired as My Fleet (auto-accept enabled).", "已确认配对为自有设备，此后互传免弹窗自动接收。")
+                            : tr("Declined pairing request.", "已拒绝该配对请求。"),
+                        kind: accept ? .success : .info
+                    )
+                } else {
+                    self.setBanner(
+                        accept
+                            ? tr("Accepted incoming transfer — receiving…", "已接受传入传输，正在接收…")
+                            : tr("Declined incoming transfer.", "已拒绝该传入传输。"),
+                        kind: .info
+                    )
+                }
                 self.refreshAll()
             }
         }
@@ -643,7 +664,7 @@ final class NearlaneViewModel: ObservableObject {
     func sendFiles(to address: String, fleetSPKI: String?, urls: [URL]) {
         let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !urls.isEmpty else {
-            setBanner(tr("Select or enter a target IP:Port first.", "请先选择目标设备或输入对方 IP:端口。"), kind: .error)
+            setBanner(tr("Select or enter a target IP:Port first.", "请先选择目标设备或输入对方 IP:端口。"), kind: .warning)
             return
         }
         let paths = urls.map(\.path)
@@ -689,7 +710,7 @@ final class NearlaneViewModel: ObservableObject {
         let trimmedAddr = address.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedAddr.isEmpty, !trimmedText.isEmpty else {
-            setBanner(tr("Enter target address and text first.", "请填写目标地址和要发送的文本。"), kind: .error)
+            setBanner(tr("Enter target address and text first.", "请填写目标地址和要发送的文本。"), kind: .warning)
             return
         }
         let ipc = self.ipc
@@ -868,7 +889,7 @@ final class NearlaneViewModel: ObservableObject {
     func sendStagedItems(to address: String, fleetSPKI: String?) {
         let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            setBanner(tr("Select or enter a target IP:Port first.", "请先选择目标设备或输入对方 IP:端口。"), kind: .error)
+            setBanner(tr("Select or enter a target IP:Port first.", "请先选择目标设备或输入对方 IP:端口。"), kind: .warning)
             return
         }
         let snapshot = stagedItems
@@ -991,7 +1012,7 @@ final class NearlaneViewModel: ObservableObject {
     func copyToPasteboard(_ text: String, label: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-        setBanner(tr("Copied \(label): \(text)", "已复制\(label)：\(text)"), kind: .info)
+        setBanner(tr("Copied \(label): \(text)", "已复制\(label)：\(text)"), kind: .success)
     }
 
     func exportDiagnostics() {
@@ -1019,7 +1040,7 @@ final class NearlaneViewModel: ObservableObject {
         } catch {
             setBanner(
                 tr("Launch at Login requires a signed app bundle: \(error.localizedDescription)", "开机自启需要已签名的应用包：\(error.localizedDescription)"),
-                kind: .info
+                kind: .warning
             )
         }
     }
@@ -1067,13 +1088,13 @@ final class NearlaneViewModel: ObservableObject {
                 } else {
                     let msg = tr("You're up to date (v\(current)).", "当前已是最新版本（v\(current)）。")
                     self.updateStatusText = msg
-                    self.setBanner(msg, kind: .info)
+                    self.setBanner(msg, kind: .success)
                 }
             } catch {
                 self.isCheckingUpdate = false
                 let msg = tr("Update check failed: \(error.localizedDescription)", "检查更新失败：\(error.localizedDescription)")
                 self.updateStatusText = msg
-                self.setBanner(msg, kind: .error)
+                self.setBanner(msg, kind: .warning)
             }
         }
     }
@@ -1131,7 +1152,7 @@ struct MainDashboardView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
-                    .background(Color.nearlaneVermilion.opacity(0.10))
+                    .background(Color.blue.opacity(0.09))
                 } else if let banner = model.bannerMessage {
                     HStack(spacing: 10) {
                         Image(systemName: bannerIcon)
@@ -1203,15 +1224,17 @@ struct MainDashboardView: View {
         switch model.bannerKind {
         case .info: return "info.circle.fill"
         case .success: return "checkmark.circle.fill"
+        case .warning: return "exclamationmark.circle.fill"
         case .error: return "exclamationmark.triangle.fill"
         }
     }
 
     private var bannerTint: Color {
         switch model.bannerKind {
-        case .info: return Color.nearlaneVermilion
+        case .info: return .blue
         case .success: return .green
-        case .error: return .orange
+        case .warning: return .orange
+        case .error: return .red
         }
     }
 }
@@ -1225,16 +1248,17 @@ struct ActiveTransfersBannerView: View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(model.activeTransfers.prefix(4)) { t in
                 let isSend = t.direction == "send"
+                let isPair = t.direction == "pair"
                 let isFailed = t.status == "failed"
                 let isCompleted = t.status == "completed"
-                let accent: Color = isFailed ? .red : (isCompleted ? .green : Color.nearlaneVermilion)
+                let accent: Color = isFailed ? .red : (isCompleted ? .green : .blue)
                 let pct: Double = t.total_bytes > 0
                     ? min(100.0, Double(t.bytes_transferred) * 100.0 / Double(t.total_bytes))
                     : (isCompleted ? 100.0 : 0.0)
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
-                        Image(systemName: isSend ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
+                        Image(systemName: isPair ? "checkmark.shield.fill" : (isSend ? "arrow.up.circle.fill" : "arrow.down.circle.fill"))
                             .foregroundStyle(accent)
                         Text(directionTitle(t))
                             .font(.subheadline.weight(.semibold))
@@ -1253,7 +1277,7 @@ struct ActiveTransfersBannerView: View {
                             .background(accent.opacity(0.14), in: Capsule())
                             .foregroundStyle(accent)
                         if !t.isActive {
-                            if isCompleted && !isSend {
+                            if isCompleted && !isSend && !isPair {
                                 Button(tr("Show in Finder", "打开目录")) {
                                     model.openReceiveDirectory()
                                 }
@@ -1317,7 +1341,11 @@ struct ActiveTransfersBannerView: View {
     }
 
     private func directionTitle(_ t: ActiveTransferDTO) -> String {
-        if t.direction == "send" {
+        if t.direction == "pair" {
+            if t.isActive { return tr("Pairing with \(t.peer_name)", "正在与 \(t.peer_name) 配对") }
+            if t.status == "completed" { return tr("Paired with \(t.peer_name)", "已与 \(t.peer_name) 完成配对") }
+            return tr("Pair with \(t.peer_name)", "配对 · \(t.peer_name)")
+        } else if t.direction == "send" {
             if t.isActive { return tr("Sending to \(t.peer_name)", "正在发送至 \(t.peer_name)") }
             if t.status == "completed" { return tr("Sent to \(t.peer_name)", "已发送至 \(t.peer_name)") }
             return tr("Send to \(t.peer_name)", "发送至 \(t.peer_name)")
@@ -1420,12 +1448,12 @@ struct DevicesView: View {
                             .foregroundStyle(Color.nearlaneVermilion)
                         Spacer()
                         Button(isPairing ? tr("Confirm Pair", "确认配对") : tr("Accept", "接受")) {
-                            model.respondGuest(offerID: offer.offer_id, accept: true, block: false)
+                            model.respondGuest(offerID: offer.offer_id, accept: true, block: false, isPairing: isPairing)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         Button(tr("Decline", "拒绝")) {
-                            model.respondGuest(offerID: offer.offer_id, accept: false, block: false)
+                            model.respondGuest(offerID: offer.offer_id, accept: false, block: false, isPairing: isPairing)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -2014,11 +2042,11 @@ struct GuestOffersView: View {
                         .foregroundStyle(.secondary)
                     HStack(spacing: 10) {
                         Button(offer.is_pairing_request == true ? tr("Confirm Pair", "确认配对") : tr("Accept", "接受")) {
-                            model.respondGuest(offerID: offer.offer_id, accept: true, block: false)
+                            model.respondGuest(offerID: offer.offer_id, accept: true, block: false, isPairing: offer.is_pairing_request == true)
                         }
                         .buttonStyle(.borderedProminent)
                         Button(tr("Decline", "拒绝")) {
-                            model.respondGuest(offerID: offer.offer_id, accept: false, block: false)
+                            model.respondGuest(offerID: offer.offer_id, accept: false, block: false, isPairing: offer.is_pairing_request == true)
                         }
                         Button(tr("Block Device", "屏蔽设备"), role: .destructive) {
                             model.respondGuest(offerID: offer.offer_id, accept: false, block: true)
