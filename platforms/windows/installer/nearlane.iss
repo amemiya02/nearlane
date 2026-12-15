@@ -1,8 +1,8 @@
 #ifndef AppVersion
-  #define AppVersion "0.1.3"
+  #define AppVersion "0.1.4"
 #endif
 #ifndef SourceDir
-  #define SourceDir "..\..\..\nearlane-0.1.3-windows-x64"
+  #define SourceDir "..\..\..\nearlane-0.1.4-windows-x64"
 #endif
 #ifndef OutputDir
   #define OutputDir "..\..\..\dist"

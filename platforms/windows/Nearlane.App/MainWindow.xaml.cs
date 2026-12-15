@@ -29,7 +29,7 @@ namespace Nearlane.App;
 /// </summary>
 public sealed partial class MainWindow : Window
 {
-    private const string CurrentVersion = "0.1.3";
+    private const string CurrentVersion = "0.1.4";
     private const string ReleasesUrl = "https://github.com/amemiya02/nearlane/releases/latest";
 
     private enum StagedItemKind { File, Folder, Text }
