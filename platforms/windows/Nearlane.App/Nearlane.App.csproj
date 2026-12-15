@@ -19,7 +19,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <DefaultLanguage>en-US</DefaultLanguage>
     <ApplicationIcon>Assets\Nearlane.ico</ApplicationIcon>
-    <Version>0.1.2</Version>
+    <Version>0.1.3</Version>
     <Product>Nearlane</Product>
     <Company>Nearlane</Company>
     <Description>Zero-account, offline LAN file transfer powered by QUIC mTLS 1.3</Description>

@@ -439,7 +439,7 @@ final class NearlaneMobileCoordinator: ObservableObject {
     private var activeActivity: Activity<NearlaneTransferAttributes>?
 
     var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.2"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.3"
     }
 
     var receiveDirectoryURL: URL {

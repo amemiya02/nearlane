@@ -290,7 +290,7 @@ final class NearlaneViewModel: ObservableObject {
     @Published var updateReleaseURL: URL = URL(string: "https://github.com/amemiya02/nearlane/releases/latest")!
 
     var currentAppVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? status?.version ?? "0.1.2"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? status?.version ?? "0.1.3"
     }
 
     private let ipc = NearlaneIPCClient.shared
