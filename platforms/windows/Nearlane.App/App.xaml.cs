@@ -13,6 +13,7 @@ public partial class App : Application
     readonly DispatcherQueue queue = DispatcherQueue.GetForCurrentThread();
     readonly CancellationTokenSource quitting = new();
     readonly Service service = new(Assembly.GetExecutingAssembly().GetName().Version!.ToString(3));
+    readonly Queue<Exception> latest = new();
     Notifier? notifier;
     Tray? tray;
 
@@ -22,7 +23,15 @@ public partial class App : Application
     public App(string[] arguments)
     {
         this.arguments = arguments;
-        UnhandledException += (_, e) => Note($"{e.Message}\n{e.Exception}");
+        // XAML passes errors on without where they come from, and sometimes with the text of another one.
+        var thread = Environment.CurrentManagedThreadId;
+        AppDomain.CurrentDomain.FirstChanceException += (_, e) =>
+        {
+            if (Environment.CurrentManagedThreadId != thread) return;
+            latest.Enqueue(e.Exception);
+            if (latest.Count > 5) latest.Dequeue();
+        };
+        UnhandledException += (_, e) => Note($"{e.Message}\n{e.Exception}\n\nThe latest errors, handled ones too:\n{string.Join("\n\n", latest)}");
         IEngine engine = service;
 #if DEBUG
         if (Recording.Requested is { } recording) engine = recording;

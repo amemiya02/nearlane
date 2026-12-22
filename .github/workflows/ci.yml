@@ -83,6 +83,15 @@ jobs:
             throw "Nearlane ended with code $($app.ExitCode)"
           }
           target/debug/nearlane.exe status
+      - name: What a debugger sees of the app
+        if: failure()
+        timeout-minutes: 6
+        shell: pwsh
+        run: |
+          $debugger = "${env:ProgramFiles(x86)}/Windows Kits/10/Debuggers/x64/cdb.exe"
+          if (-not (Test-Path $debugger) -or -not (Test-Path build/win-app/Nearlane.exe)) { exit 0 }
+          Set-Content commands.txt 'sxn eh', 'sxe -c "k 40; gn" e0434352', 'g', '.lastevent', 'k 60', '!analyze -v', 'q'
+          & $debugger -y "srv*$env:TEMP/symbols*https://msdl.microsoft.com/download/symbols" -cf commands.txt build/win-app/Nearlane.exe
       - uses: actions/upload-artifact@v4
         if: always()
         with:
