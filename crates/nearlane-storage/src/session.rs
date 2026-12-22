@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -253,8 +253,8 @@ impl ManifestBuilder {
                 state.bytes_done += entry.size;
             }
         }
-        // Append mode keeps later writes contiguous after the log is cut back to zero.
-        let log = OpenOptions::new().create(true).append(true).open(&log_path)?;
+        // Not in append mode, in which Windows refuses to cut the log.
+        let log = OpenOptions::new().create(true).truncate(false).write(true).open(&log_path)?;
         let session = StagingSession {
             dir: self.dir,
             payload: self.payload,
@@ -426,7 +426,7 @@ impl StagingSession {
                 self.forget_large(&mut state, index);
                 drop(state);
                 // Without the log, the next attempt starts over instead of repeating the mismatch.
-                self.log.lock().set_len(0)?;
+                clear(&self.log.lock())?;
                 Err(StorageError::IntegrityMismatch(format!("entry {index} failed its final check")))
             }
         }
@@ -479,6 +479,8 @@ impl StagingSession {
         fs::rename(&tmp, self.dir.join("commit.json"))?;
         sync_dir(&self.dir)?;
 
+        // Some Windows volumes keep the folder of an open file.
+        drop(self.log);
         finish_commit(&self.dir, plan)
     }
 
@@ -498,7 +500,7 @@ impl StagingSession {
 
     /// Delete everything received so far.
     pub fn discard(self) -> Result<()> {
-        self.state.lock().open_files.clear();
+        drop((self.state, self.log));
         Ok(fs::remove_dir_all(&self.dir)?)
     }
 
@@ -602,7 +604,7 @@ impl StagingSession {
         }
         // Only now, so that a crash while re-hashing does not lose the old log.
         let mut file = self.log.lock();
-        file.set_len(0)?;
+        clear(&file)?;
         Ok(file.write_all(&log)?)
     }
 
@@ -634,6 +636,12 @@ impl StagingSession {
             }
         }
     }
+}
+
+/// Empty the log. What is written next goes to its start.
+fn clear(mut log: &File) -> io::Result<()> {
+    log.set_len(0)?;
+    log.rewind()
 }
 
 fn push_record(out: &mut Vec<u8>, index: u32, chunk: u32, hash: &[u8; 32]) {

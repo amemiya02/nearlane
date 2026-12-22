@@ -9,10 +9,10 @@ use nearlane_core::{
     Approval, ApprovalKind, Device, Direction, Engine, EngineConfig, ErrorCode, PairingAttempt, PairingStatus, Request,
     Snapshot, Status, Transfer,
 };
-use nearlane_identity::{DeviceKey, FleetRoster, TrustPolicy};
+use nearlane_identity::{DeviceKey, FleetRoster, TrustPolicy, sas_commitment};
 use nearlane_proto::{
-    ALPN_TRANSFER, Cancel, Hello, MAX_CONTROL_FRAME_BYTES, PairConfirm, PairHello, SessionOffer, WireFrame,
-    cancel_reason, read_envelope, transfer_kind, verdict_code,
+    ALPN_PAIR, ALPN_TRANSFER, Cancel, Hello, MAX_CONTROL_FRAME_BYTES, PROTO_MAJOR, PROTO_MINOR, PairConfirm, PairHello,
+    PairProof, SessionOffer, WireFrame, cancel_reason, pair_mode, read_envelope, transfer_kind, verdict_code,
 };
 use nearlane_storage::STAGING_DIR_PREFIX;
 use nearlane_transport::{
@@ -94,6 +94,12 @@ impl Node {
         self.until(&format!("pairing to be {status:?}"), wanted).await
     }
 
+    /// Whatever came of it.
+    async fn pairing_is_over(&self) {
+        let over = |status| matches!(status, PairingStatus::Paired | PairingStatus::Failed);
+        self.until("the end of pairing", |s| s.pairing.attempt.as_ref().filter(|a| over(a.status)).map(drop)).await;
+    }
+
     async fn transfer(&self, status: Status) -> Transfer {
         let wanted = |s: &Snapshot| s.transfers.first().cloned().filter(|transfer| transfer.status == status);
         self.until(&format!("a transfer to be {status:?}"), wanted).await
@@ -132,7 +138,9 @@ impl Node {
 
     /// Too short to be announced, but there if one looks.
     async fn until_storing(&self) {
+        let start = Instant::now();
         while !self.snapshot().transfers.first().is_some_and(|t| t.status == Status::Finishing) {
+            assert!(start.elapsed() < Duration::from_secs(60), "never stored: {:#?}", self.snapshot().transfers);
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
@@ -298,6 +306,74 @@ async fn pairing_ends_when_either_person_disagrees() {
     a.call(Request::PairCancel).await;
     b.until("the request to go away", |s| s.approvals.is_empty().then_some(())).await;
     assert!(!a.trusts(&b) && !b.trusts(&a));
+}
+
+/// Codes that differ mean that somebody sits in between, and whoever that is has long said yes.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_never_counts_as_agreement() {
+    let (a, b) = (node("a").await, node("b").await);
+    for round in 0..12 {
+        a.call(Request::PairRequest { to: b.address() }).await;
+        b.answer(&b.approval().await.id, true).await;
+        b.attempt(PairingStatus::Waiting).await;
+        // The answer arrives while the person still compares.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        a.call(Request::PairCancel).await;
+        b.pairing_is_over().await;
+        assert!(!a.trusts(&b) && !b.trusts(&a), "round {round}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_can_confirm_what_the_other_side_has_cancelled() {
+    let (a, b) = (node("a").await, node("b").await);
+    a.call(Request::PairRequest { to: b.address() }).await;
+    b.answer(&b.approval().await.id, true).await;
+    a.attempt(PairingStatus::Comparing).await;
+    b.attempt(PairingStatus::Waiting).await;
+    b.call(Request::PairCancel).await;
+    a.attempt(PairingStatus::Failed).await;
+    assert_eq!(a.fails(Request::PairConfirm).await, ErrorCode::NotFound);
+    assert!(!a.trusts(&b) && !b.trusts(&a));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn blocking_a_device_ends_its_pairing() {
+    let (b, stranger) = (node("b").await, Stranger::new());
+    let (address, policy) = (b.address().parse().unwrap(), TrustPolicy::AcceptAnyP256);
+    let connection = stranger.endpoint.connect(address, &stranger.key, "s", policy, ALPN_PAIR).await.unwrap();
+    let (mut send, mut recv) = connection.open_bi().await.unwrap();
+    let (mode, sas) = (pair_mode::SAS_NUMERIC, sas_commitment(&[7; 32]));
+    let hello = PairHello { proto_major: PROTO_MAJOR, proto_minor: PROTO_MINOR, mode, device_name: "s".into(), sas };
+    send.write_all(&WireFrame::PairHello(hello).encode().unwrap()).await.unwrap();
+    read_envelope(&mut recv, MAX_CONTROL_FRAME_BYTES).await.unwrap().unwrap();
+    let proof = PairProof { one_time_token: [0; 16], accepted: true, sas_reveal: [7; 32] };
+    send.write_all(&WireFrame::PairProof(proof).encode().unwrap()).await.unwrap();
+    b.answer(&b.approval().await.id, true).await;
+    b.attempt(PairingStatus::Waiting).await;
+
+    let link = stranger.connect(&b).await;
+    link.send_offer(offer(1)).unwrap();
+    let id = b.approval().await.id;
+    b.call(Request::Answer { id, accept: false, block: true }).await;
+    connection.close(0u32.into(), b"paired");
+    b.pairing_is_over().await;
+    assert!(b.own_devices().is_empty());
+}
+
+/// Own devices are accepted without a question. A stolen one must not use that to come back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_cannot_undo_its_removal_by_pairing() {
+    let (a, b) = (node("a").await, node("b").await);
+    pair(&a, &b).await;
+    b.call(Request::PairOpen).await;
+    a.call(Request::PairRequest { to: b.address() }).await;
+    a.attempt(PairingStatus::Comparing).await;
+    b.attempt(PairingStatus::Waiting).await;
+    b.call(Request::RemoveDevice { id: a.id() }).await;
+    a.call(Request::PairConfirm).await;
+    b.pairing_is_over().await;
+    assert!(!b.trusts(&a));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -638,6 +714,8 @@ async fn blocking_a_device_answers_all_its_questions() {
 }
 
 /// As if the power had failed in the middle.
+/// Windows does not let anybody copy a database in use.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_transfer_that_a_crash_ended_says_so() {
     let (b, stranger) = (node("b").await, Stranger::new());
@@ -750,6 +828,10 @@ async fn messages_that_wait_for_the_user_have_a_limit() {
     b.until("the last message", |s| s.texts.first().filter(|t| t.text.starts_with('3')).map(drop)).await;
     let kept: usize = b.snapshot().texts.iter().map(|text| text.text.len()).sum();
     assert!(kept <= 8 << 20, "{kept}");
+
+    let id = b.snapshot().texts[0].id.clone();
+    b.call(Request::DismissText { id: id.clone() }).await;
+    assert!(b.snapshot().texts.iter().all(|text| text.id != id));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -763,15 +845,15 @@ async fn messages_arrive_but_never_touch_the_disk() {
     let text = b.until("the message", |s| s.texts.first().cloned()).await;
     assert_eq!((&*text.text, &*text.peer_name), ("the password is 你好-42", "a"));
     b.transfer(Status::Completed).await;
-    for node in [&a, &b] {
+    for node in [a, b] {
+        // Windows does not let anybody read a database in use.
+        node.engine.shutdown().await;
         for entry in fs::read_dir(node.home.path().join("data")).unwrap() {
             let bytes = fs::read(entry.unwrap().path()).unwrap();
             assert!(!bytes.windows(8).any(|window| window == b"password"));
         }
         assert!(!node.home.path().join("received").exists());
     }
-    b.call(Request::DismissText { id: text.id }).await;
-    assert!(b.snapshot().texts.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -995,9 +1077,9 @@ async fn a_report_for_developers_names_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn bad_requests_are_explained() {
     let a = node("a").await;
-    let send = |to: &str, path: &str| Request::Send { to: to.into(), paths: vec![path.into()], follow_symlinks: false };
-    assert_eq!(a.fails(send("8.8.8.8", "/etc/hosts")).await, ErrorCode::InvalidRequest);
-    assert_eq!(a.fails(send("127.0.0.1", "/no/such/file")).await, ErrorCode::SourceUnreadable);
+    let send = |to: &str, path: PathBuf| Request::Send { to: to.into(), paths: vec![path], follow_symlinks: false };
+    assert_eq!(a.fails(send("8.8.8.8", a.file("f", b"1"))).await, ErrorCode::InvalidRequest);
+    assert_eq!(a.fails(send("127.0.0.1", a.home.path().join("missing"))).await, ErrorCode::SourceUnreadable);
     assert_eq!(a.fails(Request::SendText { to: "127.0.0.1".into(), text: " ".into() }).await, ErrorCode::NothingToSend);
     let reply: Value = serde_json::from_slice(&a.engine.call_json(b"{\"method\":\"dance\"}").await).unwrap();
     assert_eq!(reply["error"]["code"], "invalid_request");

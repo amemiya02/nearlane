@@ -22,6 +22,7 @@ public partial class App : Application
     public App(string[] arguments)
     {
         this.arguments = arguments;
+        UnhandledException += (_, e) => Note($"{e.Message}\n{e.Exception}");
         IEngine engine = service;
 #if DEBUG
         if (Recording.Requested is { } recording) engine = recording;
@@ -30,6 +31,14 @@ public partial class App : Application
 #endif
         Model = new(engine);
         InitializeComponent();
+    }
+
+    /// Keeps why the app ended, next to the data of the service. Windows itself only tells that it did.
+    public static void Note(string reason)
+    {
+        var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "nearlane");
+        try { File.WriteAllText(Path.Combine(Directory.CreateDirectory(folder).FullName, "app-error.txt"), $"{DateTimeOffset.Now:O}\n{reason}\n"); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
     }
 
     /// The opposite of what bindings make of a truth value.

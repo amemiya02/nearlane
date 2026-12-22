@@ -8,7 +8,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nearlane_identity::{PairingWindow, QrPairingPayload, SpkiHash, TrustPolicy, now_unix_ms, sas_commitment};
+use nearlane_identity::{
+    FleetRoster, PairingWindow, QrPairingPayload, SpkiHash, TrustPolicy, now_unix_ms, sas_commitment,
+};
 use nearlane_proto::{
     ALPN_PAIR, MAX_CONTROL_FRAME_BYTES, PROTO_MAJOR, PROTO_MINOR, PairConfirm, PairHello, PairProof, WireFrame,
     cancel_reason, pair_mode, read_envelope,
@@ -64,6 +66,17 @@ struct Route {
     addresses: Vec<SocketAddr>,
     label: String,
     invitation: Option<QrPairingPayload>,
+}
+
+/// Why this device says yes to another that asked.
+#[derive(Clone, Copy, PartialEq)]
+enum Consent {
+    /// It has the secret of an invitation that a person opened.
+    Invitation,
+    /// It is an own device already, so nobody was asked.
+    Own,
+    /// A person compared the codes.
+    Person,
 }
 
 struct Channel {
@@ -206,9 +219,10 @@ impl Engine {
         let (number, cancelled, agreed) = self.show_attempt(view);
         self.spawn(|this| async move {
             tokio::select! {
-                result = this.pair(number, route, agreed) => this.finish_attempt(number, result),
+                biased;
                 // The other device notices that the connection is gone.
                 _ = cancelled.cancelled() => {}
+                result = this.pair(number, route, agreed) => this.finish_attempt(number, result),
             }
         });
     }
@@ -229,7 +243,7 @@ impl Engine {
             return Err(TransportError::IdentityMismatch.into());
         }
         let (send, recv) = connection.open_bi().await.map_err(TransportError::from)?;
-        let mut channel = Channel { connection, send, recv };
+        let mut channel = Channel { connection: connection.clone(), send, recv };
         let mode = if route.invitation.is_some() { pair_mode::QR_PINNED } else { pair_mode::SAS_NUMERIC };
         let secret = rand::random();
         channel.send(&self.pair_hello(mode, sas_commitment(&secret))).await?;
@@ -260,14 +274,29 @@ impl Engine {
                 other => Err(unexpected(&other)),
             }
         };
+        // Only a yes counts. If the attempt is gone, waiting ends with an error.
         let confirmed = async {
-            if route.invitation.is_none() {
-                let waited = tokio::time::timeout(COMPARE_TIMEOUT, agreed.wait_for(|agreed| *agreed)).await;
-                waited.map_err(|_| ApiError::new(ErrorCode::PairingExpired, "nobody confirmed the code"))?.ok();
+            if route.invitation.is_some() {
+                return Ok(());
             }
-            Ok(())
+            let agreed = tokio::time::timeout(COMPARE_TIMEOUT, agreed.wait_for(|agreed| *agreed));
+            tokio::select! {
+                biased;
+                // The other person cancelled, so only this side would trust the other.
+                lost = connection.closed() => Err(TransportError::from(lost).into()),
+                agreed = agreed => match agreed {
+                    Ok(Ok(_)) => Ok(()),
+                    _ => Err(ApiError::new(ErrorCode::PairingExpired, "nobody confirmed the code")),
+                },
+            }
         };
         let (PairConfirm { roster_update, presence_key, .. }, ()) = tokio::try_join!(accepted, confirmed)?;
+        // If this person was first, nobody has looked since.
+        if route.invitation.is_none()
+            && let Some(lost) = connection.close_reason()
+        {
+            return Err(TransportError::from(lost).into());
+        }
         self.change_roster(|roster| {
             let had_others = roster.active_members().count() > 1;
             if let Some(update) = &roster_update {
@@ -323,34 +352,39 @@ impl Engine {
         };
         let Ok(WireFrame::PairProof(proof)) = proof else { return Ok(()) };
 
-        let accepted = match hello.mode {
+        let consent = match hello.mode {
             pair_mode::QR_PINNED => self.update(|state| {
-                let window = state.pairing.window.as_mut();
-                window.is_some_and(|(window, _)| window.verify_token(&proof.one_time_token).is_ok())
+                let (window, _) = state.pairing.window.as_mut()?;
+                window.verify_token(&proof.one_time_token).is_ok().then_some(Consent::Invitation)
             }),
             // Versions up to 0.1.4 commit to nothing, see `Hello::sas`.
             pair_mode::SAS_NUMERIC if sas_commitment(&proof.sas_reveal) == hello.sas => {
                 let code = sas_code(&channel.connection, &proof.sas_reveal, &ours)?;
                 let gone = channel.connection.clone();
                 let withdrawn = async move { drop(gone.closed().await) };
-                self.is_own(&device)
-                    || self.ask_about_pairing(device, peer_name.clone(), code, COMPARE_TIMEOUT, withdrawn).await
+                if self.is_own(&device) {
+                    Some(Consent::Own)
+                } else {
+                    let asked = self.ask_about_pairing(device, peer_name.clone(), code, COMPARE_TIMEOUT, withdrawn);
+                    asked.await.then_some(Consent::Person)
+                }
             }
-            _ => false,
+            _ => None,
         };
-        if !accepted {
+        let Some(consent) = consent else {
             let refusal = PairConfirm { accepted: false, roster_update: None, presence_key: None };
             let _ = channel.send(&WireFrame::PairConfirm(refusal)).await;
             let _ = channel.send.finish();
             let _ = tokio::time::timeout(REPLY_TIMEOUT, channel.connection.closed()).await;
             return Ok(());
-        }
+        };
         let view =
             PairingAttempt { peer_name: peer_name.clone(), code: None, status: PairingStatus::Waiting, error: None };
         let (number, cancelled, _) = self.show_attempt(view);
         let result = tokio::select! {
-            result = self.complete_pairing(&mut channel, public_key, device, peer_name) => result,
+            biased;
             _ = cancelled.cancelled() => return Ok(()),
+            result = self.complete_pairing(&mut channel, public_key, device, peer_name, consent) => result,
         };
         self.finish_attempt(number, result);
         Ok(())
@@ -362,9 +396,15 @@ impl Engine {
         public_key: Vec<u8>,
         device: SpkiHash,
         peer_name: String,
+        consent: Consent,
     ) -> Result<(), ApiError> {
+        // Whoever removes a device must not get it back because nobody was asked.
+        let is_welcome = |roster: &FleetRoster| consent != Consent::Own || roster.is_trusted_member(&device);
         let introduction = {
             let mut roster = self.roster.read().clone();
+            if !is_welcome(&roster) {
+                return Err(refused());
+            }
             roster.ensure_member(&self.key, public_key.clone(), peer_name.clone())?;
             let (update, key) = (roster.to_wire_update(), roster.current_presence_key_wire());
             PairConfirm { accepted: true, roster_update: Some(update), presence_key: Some(key) }
@@ -378,7 +418,15 @@ impl Engine {
             Ok(_) => return Err(refused()),
             Err(_) => return Err(ApiError::new(ErrorCode::PairingExpired, "nobody confirmed the code")),
         }
-        self.change_roster(|roster| Ok(roster.ensure_member(&self.key, public_key, peer_name.clone())?))?;
+        if consent == Consent::Person && self.state.lock().blocked.contains(&device) {
+            return Err(refused());
+        }
+        self.change_roster(|roster| {
+            if !is_welcome(roster) {
+                return Err(refused());
+            }
+            Ok(roster.ensure_member(&self.key, public_key, peer_name.clone())?)
+        })?;
         self.remember_as(device, peer_name, channel.connection.remote_address());
         Ok(())
     }

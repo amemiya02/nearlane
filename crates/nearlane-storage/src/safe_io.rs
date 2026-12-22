@@ -89,7 +89,8 @@ impl StagingRoot {
         if create && let Some(parent) = full.parent() {
             fs::create_dir_all(parent)?;
         }
-        OpenOptions::new().read(true).write(create).create(create).truncate(truncate).open(full)
+        // Windows sets the time of a file only for those who may write to it.
+        OpenOptions::new().read(true).write(true).create(create).truncate(truncate).open(full)
     }
 
     /// Open directory `rel` one segment at a time, refusing symlinks at every step.

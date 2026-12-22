@@ -35,7 +35,12 @@ public static class Program
         Application.Start(_ =>
         {
             SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(DispatcherQueue.GetForCurrentThread()));
-            started.SetResult(new App(arguments));
+            try { started.SetResult(new App(arguments)); }
+            catch (Exception error)
+            {
+                App.Note(error.ToString());
+                throw;
+            }
         });
     }
 

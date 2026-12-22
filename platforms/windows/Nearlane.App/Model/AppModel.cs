@@ -39,7 +39,8 @@ public sealed class AppModel : INotifyPropertyChanged
 
     /// Devices, with headings, hints and the way to add one.
     public ObservableCollection<object> Pane { get; } = [];
-    public IReadOnlyList<object> Footer { get; }
+    /// An array, because WinUI cannot read every kind of list.
+    public object[] Footer { get; }
     public ObservableCollection<ApprovalRow> Approvals { get; } = [];
     public ObservableCollection<TransferRow> Transfers { get; } = [];
     public Draft Draft { get; } = new();

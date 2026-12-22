@@ -37,10 +37,11 @@ jobs:
           # Two programs on GitHub's Macs cannot find each other. On other Macs, this test runs.
           - { os: macos-26, skip: --skip backends_find_each_other }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --workspace -- ${{ matrix.skip }}
+      - run: cargo test --workspace --no-fail-fast -- ${{ matrix.skip }}
 
   linux:
     runs-on: ubuntu-latest
@@ -72,8 +73,22 @@ jobs:
           Copy-Item target/debug/nearlaned.exe build/win-app
           $app = Start-Process build/win-app/Nearlane.exe -PassThru
           Start-Sleep 20
-          if ($app.HasExited) { throw "Nearlane ended with code $($app.ExitCode)" }
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $picture = [System.Drawing.Bitmap]::new($screen.Width, $screen.Height)
+          [System.Drawing.Graphics]::FromImage($picture).CopyFromScreen($screen.Location, [System.Drawing.Point]::Empty, $screen.Size)
+          $picture.Save("$pwd/windows.png")
+          if ($app.HasExited) {
+            Get-Content "$env:LOCALAPPDATA/nearlane/app-error.txt" -ErrorAction Continue
+            throw "Nearlane ended with code $($app.ExitCode)"
+          }
           target/debug/nearlane.exe status
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-app
+          path: windows.png
+          if-no-files-found: ignore
 
   apple:
     runs-on: macos-26

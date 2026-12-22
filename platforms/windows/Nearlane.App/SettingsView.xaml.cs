@@ -29,7 +29,8 @@ public sealed partial class SettingsView : UserControl
     AppModel Model => App.Model;
 
     /// In the order of the enumeration.
-    IReadOnlyList<string> Visibilities { get; } = [Words.VisibilityEveryone, Words.VisibilityFleetOnly, Words.VisibilityStealth];
+    /// An array, because WinUI cannot read every kind of list.
+    string[] Visibilities { get; } = [Words.VisibilityEveryone, Words.VisibilityFleetOnly, Words.VisibilityStealth];
 
     void Follow(object? sender, PropertyChangedEventArgs e)
     {
