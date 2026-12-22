@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.Nearlane" parent="@android:style/Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#111317</item>
+        <item name="android:windowBackground">#121316</item>
     </style>
 </resources>

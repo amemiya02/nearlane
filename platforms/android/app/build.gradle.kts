@@ -1,55 +1,82 @@
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.kotlin.serialization)
 }
+
+/** The Android that tests run on. Resolved here so that tests need no network of their own. */
+val robolectricSdk = configurations.create("robolectricSdk") { isTransitive = false }
 
 android {
     namespace = "app.nearlane.android"
-    compileSdk = 36
+    compileSdk {
+        version = release(37) { minorApiLevel = 2 }
+    }
 
     defaultConfig {
         applicationId = "app.nearlane.android"
-        // D3: Minimum API raised to 30 (Android 11+) to avoid Android 10 scoped-storage transition
         minSdk = 30
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.1.4"
+        versionCode = 6
+        versionName = "0.2.0"
+        ndk { abiFilters += "arm64-v8a" }
     }
 
-    buildFeatures {
-        compose = true
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+        }
     }
 
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
-    }
+    buildFeatures { compose = true }
 
     androidResources {
-        // §10.6: Per-app language support on Android 13+ for en & zh-Hans
         localeFilters += listOf("en", "zh-rCN")
+        generateLocaleConfig = true
     }
 
-    packaging {
-        jniLibs {
-            // Ensures clean installation across Android 11–16 devices including 16 KB page-size kernels
-            useLegacyPackaging = true
+    // The app is downloaded directly, so a small file matters more than saving a copy on the device.
+    packaging { jniLibs.useLegacyPackaging = true }
+
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+            all { test ->
+                val sdk = robolectricSdk.elements.map { it.single().asFile.parent }
+                val states = rootDir.resolve("../../tests/ui-states")
+                val pictures = layout.buildDirectory.dir("pictures").get()
+                test.inputs.files(robolectricSdk)
+                test.inputs.dir(states)
+                test.jvmArgumentProviders += CommandLineArgumentProvider {
+                    listOf(
+                        "-Drobolectric.offline=true",
+                        "-Drobolectric.dependency.dir=${sdk.get()}",
+                        "-Dnearlane.states=$states",
+                        "-Dnearlane.pictures=$pictures",
+                    )
+                }
+                test.maxHeapSize = "2g"
+            }
         }
     }
 }
 
-kotlin {
-    compilerOptions {
-        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
-    }
-}
-
 dependencies {
-    implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.core)
     implementation(libs.androidx.activity.compose)
-    implementation(libs.androidx.lifecycle.runtime.ktx)
-    implementation(platform(libs.androidx.compose.bom))
-    implementation(libs.androidx.compose.ui)
-    implementation(libs.androidx.compose.material3)
+    implementation(platform(libs.compose.bom))
+    implementation(libs.compose.material3)
+    implementation(libs.compose.navigation.suite)
+    implementation(libs.compose.adaptive.navigation)
+    implementation(libs.kotlinx.serialization.json)
+    implementation(libs.camera.camera2)
+    implementation(libs.camera.lifecycle)
+    implementation(libs.camera.compose)
+    implementation(libs.zxing.core)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.robolectric)
+    robolectricSdk(libs.robolectric.sdk)
 }

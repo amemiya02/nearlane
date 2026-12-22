@@ -1,11 +1,12 @@
 [Desktop Entry]
 Type=Service
 MimeType=all/all;
-Actions=SendWithNearlane;
+X-KDE-Protocols=file
 X-KDE-Priority=TopLevel
+Actions=send
 
-[Desktop Action SendWithNearlane]
+[Desktop Action send]
 Name=Send with Nearlane
-Name[zh_CN]=使用 Nearlane 发送
-Icon=network-wireless-symbolic
+Name[zh_CN]=用 Nearlane 发送
+Icon=app.nearlane.Nearlane
 Exec=nearlane-linux --send %F

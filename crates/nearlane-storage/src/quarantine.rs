@@ -1,151 +1,107 @@
-//! Metadata Application, Executable Bit Policy, and OS Quarantine Attributes (§6.5, §6.7).
+//! Modification time, permission bits and the OS "downloaded from elsewhere" mark.
 
-use std::fs;
+use std::fs::{File, FileTimes};
 use std::io;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
-use filetime::{FileTime, set_file_mtime};
-
-use crate::path_rules::is_executable_filename;
-
-/// Policy controlling quarantine marking and executable bits for a received session (§6.5, §6.7).
-#[derive(Debug, Clone, Copy)]
-pub struct SecurityMetadataPolicy {
-    pub is_fleet: bool,
-    /// Whether quarantine is requested for non-executable files (default true for both Fleet & Guest).
-    /// Executable files are ALWAYS quarantined regardless of this flag (§6.7).
-    pub attach_quarantine: bool,
-    /// Whether Fleet user executable bit is preserved (false for Guest always; false by default on Linux §6.7).
-    pub preserve_fleet_exec_bit: bool,
+/// What a received file may carry over from its sender. Every file is quarantined regardless.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataPolicy {
+    /// Keep the owner-executable bit. Never true for guests.
+    pub keep_exec: bool,
 }
 
-impl SecurityMetadataPolicy {
-    pub fn guest() -> Self {
-        Self {
-            is_fleet: false,
-            attach_quarantine: true,
-            preserve_fleet_exec_bit: false,
-        }
-    }
-
-    pub fn fleet_default() -> Self {
-        Self {
-            is_fleet: true,
-            attach_quarantine: true,
-            preserve_fleet_exec_bit: !cfg!(target_os = "linux"),
-        }
-    }
+impl MetadataPolicy {
+    pub const GUEST: Self = Self { keep_exec: false };
+    /// Linux has no quarantine mark, so nothing there would stop a received program from running.
+    pub const FLEET: Self = Self { keep_exec: !cfg!(any(target_os = "linux", target_os = "android")) };
 }
 
-/// Apply mtime, sanitized POSIX permissions, and OS quarantine mark to a staged file before commit.
-pub fn apply_file_metadata_and_quarantine(
+/// Apply `mtime_ns`, sanitized permissions and the quarantine mark to a fully written file.
+///
+/// `path` must name the same file as `file`; only Windows uses it, for the alternate data stream.
+pub fn apply_metadata(
+    file: &File,
     path: &Path,
-    file_name: &str,
     mtime_ns: i64,
-    remote_exec: bool,
-    policy: SecurityMetadataPolicy,
+    sender_exec: bool,
+    policy: MetadataPolicy,
 ) -> io::Result<()> {
-    // 1. Preserve mtime (§6.5)
-    if mtime_ns > 0 {
-        let secs = mtime_ns / 1_000_000_000;
-        let nanos = (mtime_ns % 1_000_000_000) as u32;
-        let _ = set_file_mtime(path, FileTime::from_unix_time(secs, nanos));
-    }
-
-    // 2. Sanitize POSIX mode bits: NEVER keep setuid, setgid, or sticky bits (§6.5).
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let keep_exec = policy.is_fleet && policy.preserve_fleet_exec_bit && remote_exec;
-        let mode = if keep_exec { 0o744 } else { 0o644 };
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        // Built from scratch, so setuid, setgid and sticky can never come through.
+        let mode = if policy.keep_exec && sender_exec { 0o744 } else { 0o644 };
+        file.set_permissions(PermissionsExt::from_mode(mode))?;
     }
     #[cfg(not(unix))]
+    let _ = (sender_exec, policy);
+
+    quarantine(file, path)?;
+
+    // Last, because writing the mark would otherwise bump the time on Windows.
+    if let Ok(ns @ 1..) = u64::try_from(mtime_ns)
+        && let Some(time) = UNIX_EPOCH.checked_add(Duration::from_nanos(ns))
     {
-        let _ = remote_exec;
+        // Best effort: some volumes reject times outside their range.
+        let _ = file.set_times(FileTimes::new().set_modified(time));
     }
-
-    // 3. Quarantine marking (§6.5, §6.7):
-    // Executable types are ALWAYS quarantined and CANNOT be exempted even for Fleet devices.
-    let must_quarantine = policy.attach_quarantine || is_executable_filename(file_name);
-    if must_quarantine {
-        attach_os_quarantine(path)?;
-    }
-
     Ok(())
 }
 
-/// Attach platform quarantine attribute (`com.apple.quarantine` on macOS, `Zone.Identifier` on Windows).
-pub fn attach_os_quarantine(path: &Path) -> io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        // Flag 0x0083 = quarantined, downloaded from network/peer, not user-approved
-        let value = format!("0083;{ts:08x};Nearlane;");
-        let path_c = CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
-        let name_c = CString::new("com.apple.quarantine").unwrap();
-        let rc = unsafe {
-            libc::setxattr(
-                path_c.as_ptr(),
-                name_c.as_ptr(),
-                value.as_ptr() as *const libc::c_void,
-                value.len(),
-                0,
-                libc::XATTR_NOFOLLOW,
-            )
-        };
-        if rc != 0 {
-            let err = io::Error::last_os_error();
-            // Ignore ENOTSUP on filesystems without xattr support (e.g. FAT32)
-            if err.raw_os_error() != Some(libc::ENOTSUP) {
-                return Err(err);
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let mut ads = path.as_os_str().to_os_string();
-        ads.push(":Zone.Identifier");
-        let content = "[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=nearlane://local\r\n";
-        let _ = fs::write(ads, content);
-        Ok(())
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = (path, SystemTime::now(), UNIX_EPOCH);
-        Ok(())
+#[cfg(target_os = "macos")]
+fn quarantine(file: &File, _path: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let now = UNIX_EPOCH.elapsed().unwrap_or_default().as_secs();
+    // 0x0083: quarantined, from another machine, not yet approved by the user.
+    let value = format!("0083;{now:08x};Nearlane;");
+    // SAFETY: the name is NUL-terminated and `value` outlives the call.
+    let rc = unsafe {
+        libc::fsetxattr(file.as_raw_fd(), c"com.apple.quarantine".as_ptr(), value.as_ptr().cast(), value.len(), 0, 0)
+    };
+    match io::Error::last_os_error() {
+        // FAT and some network volumes have no extended attributes.
+        err if rc != 0 && err.raw_os_error() != Some(libc::ENOTSUP) => Err(err),
+        _ => Ok(()),
     }
 }
 
-/// Check if a file on macOS carries `com.apple.quarantine` (used in unit & integration tests).
-#[cfg(target_os = "macos")]
-pub fn has_macos_quarantine(path: &Path) -> bool {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(path_c) = CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    let name_c = CString::new("com.apple.quarantine").unwrap();
-    let sz = unsafe {
-        libc::getxattr(
-            path_c.as_ptr(),
-            name_c.as_ptr(),
-            std::ptr::null_mut(),
-            0,
-            0,
-            libc::XATTR_NOFOLLOW,
-        )
-    };
-    sz > 0
+#[cfg(windows)]
+fn quarantine(_file: &File, path: &Path) -> io::Result<()> {
+    let mut stream = path.as_os_str().to_os_string();
+    stream.push(":Zone.Identifier");
+    // Best effort: FAT volumes have no alternate data streams.
+    let _ = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn quarantine(_file: &File, _path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_fleet_policy_can_keep_the_exec_bit_and_mtime_survives() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("run.sh");
+        let mtime = 1_700_000_000_123_456_789;
+        for (policy, exec, mode) in [
+            (MetadataPolicy::GUEST, true, 0o644),
+            (MetadataPolicy { keep_exec: true }, true, 0o744),
+            (MetadataPolicy { keep_exec: true }, false, 0o644),
+        ] {
+            let file = File::create(&path).unwrap();
+            apply_metadata(&file, &path, mtime, exec, policy).unwrap();
+            let meta = file.metadata().unwrap();
+            assert_eq!(meta.permissions().mode() & 0o7777, mode);
+            let got = meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap();
+            assert_eq!(got.as_secs(), 1_700_000_000);
+        }
+    }
 }

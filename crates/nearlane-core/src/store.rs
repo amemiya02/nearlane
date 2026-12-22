@@ -1,306 +1,440 @@
-//! Versioned `redb` State Store with Backup-Before-Migrate and No-Downgrade Enforcement (§10.2).
+//! What the engine remembers between runs.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use nearlane_discovery::UnicastProbeCache;
-use nearlane_identity::{FleetRoster, SpkiHash};
+use nearlane_discovery::Visibility;
+use nearlane_identity::{FleetRoster, SpkiHash, now_unix_ms};
 use redb::{Database, ReadableTable, TableDefinition};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::CoreError;
-use crate::policy::ReceiverPolicyConfig;
-use crate::queue::OfflineQueueItem;
+use crate::api::{ApiError, Direction, ErrorCode, Status, Transfer, TransferKind};
+use crate::outbox::MAX_QUEUED_MS;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
+const META: TableDefinition<&str, u32> = TableDefinition::new("meta");
+const VALUES: TableDefinition<&str, &[u8]> = TableDefinition::new("kv_json");
+const TRANSFERS: TableDefinition<&str, &[u8]> = TableDefinition::new("transfers");
 
-const META_TABLE: TableDefinition<&str, u32> = TableDefinition::new("meta");
-const KV_JSON_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("kv_json");
-const HISTORY_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("transfer_history");
-const QUEUE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("offline_queue");
+const ROSTER: &str = "fleet_roster";
+const SETTINGS: &str = "settings";
+const BLOCKED: &str = "guest_blocklist";
+const KNOWN: &str = "known_devices";
 
-const KEY_ROSTER: &str = "fleet_roster";
-const KEY_POLICY: &str = "receiver_policy";
-const KEY_UNICAST_CACHE: &str = "unicast_cache";
-const KEY_SETTINGS: &str = "app_settings";
-const KEY_BLOCKLIST: &str = "guest_blocklist";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AppSettings {
-    pub device_name: String,
-    pub visibility: nearlane_discovery::VisibilityMode,
-    pub listen_port: u16,
-    pub allow_vpn: bool,
-    pub allow_vm: bool,
-    pub language_override: Option<String>,
-    pub enable_webportal: bool,
-    pub enable_localsend_compat: bool,
-    pub enable_clipboard_sync: bool,
-    pub enable_ble_beacon: bool,
+/// What the user chose. `None` follows the default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Settings {
+    pub device_name: Option<String>,
+    pub visibility: Visibility,
+    pub receive_dir: Option<PathBuf>,
 }
 
-impl Default for AppSettings {
-    fn default() -> Self {
-        Self {
-            device_name: default_hostname(),
-            visibility: nearlane_discovery::VisibilityMode::Everyone,
-            listen_port: nearlane_proto::DEFAULT_QUIC_PORT,
-            allow_vpn: false,
-            allow_vm: false,
-            language_override: None,
-            // D7: Phase 4 features default OFF
-            enable_webportal: false,
-            enable_localsend_compat: false,
-            enable_clipboard_sync: false,
-            enable_ble_beacon: false,
-        }
+/// What one of the user's own devices last looked like.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Known {
+    pub name: String,
+    pub address: SocketAddr,
+}
+
+/// A transfer with what is needed to repeat it or to recognize a repetition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Record {
+    pub transfer: Transfer,
+    pub source: Option<Source>,
+    /// The manifest of a received transfer, and the folder where it was going.
+    #[serde(default)]
+    pub root: Option<[u8; 32]>,
+    #[serde(default)]
+    pub folder: Option<PathBuf>,
+}
+
+impl Record {
+    /// Where there may be a part of it that has arrived.
+    pub fn staged_in(&self) -> Option<&PathBuf> {
+        self.folder.as_ref().filter(|_| self.transfer.status != Status::Completed)
     }
 }
 
-fn default_hostname() -> String {
-    std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_else(|_| "Nearlane Device".into())
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Source {
+    Files {
+        paths: Vec<PathBuf>,
+        follow_symlinks: bool,
+    },
+    /// Messages are never written to disk.
+    #[serde(skip)]
+    Text(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TransferHistoryRecord {
-    pub transfer_id_hex: String,
-    pub direction: String, // "send" | "receive"
-    pub peer_name: String,
-    pub peer_spki_hex: String,
-    pub trust_mode: String, // "fleet" | "guest" | "webportal" | "localsend"
-    pub status: String,     // "completed" | "failed" | "cancelled"
-    pub total_bytes: u64,
-    pub committed_entries: u64,
-    pub rejected_entries: u64,
-    pub skipped_entries: u64,
-    pub timestamp_ms: i64,
-    pub dest_path: Option<String>,
-}
-
-/// Exclusive owner of the Nearlane `redb` database (§4.1, §4.2, §10.2).
-pub struct StateStore {
+pub(crate) struct Store {
     db: Database,
-    #[allow(dead_code)]
-    path: PathBuf,
 }
 
-impl StateStore {
-    /// Open or create the `redb` state store, enforcing schema version rules (§10.2):
-    /// - Newer schema version -> fail cleanly with `CoreError::DbNewerVersion` (never downgrade!)
-    /// - Older schema version -> backup database file before forward migration
-    pub fn open(path: &Path) -> Result<Self, CoreError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let existed = path.exists();
-        let db = Database::create(path).map_err(|e| CoreError::Db(e.to_string()))?;
+impl<E: Into<redb::Error>> From<E> for StoreError {
+    fn from(err: E) -> Self {
+        Self(err.into().to_string())
+    }
+}
 
-        // Ensure tables exist and inspect schema_version
-        let existing_version = {
-            let rtx = db.begin_read().map_err(|e| CoreError::Db(e.to_string()))?;
-            match rtx.open_table(META_TABLE) {
-                Ok(t) => t
-                    .get("schema_version")
-                    .map_err(|e| CoreError::Db(e.to_string()))?
-                    .map(|g| g.value()),
-                Err(_) => None,
+pub(crate) struct StoreError(String);
+
+impl From<StoreError> for ApiError {
+    fn from(err: StoreError) -> Self {
+        Self::new(ErrorCode::StorageFailed, format!("state database: {}", err.0))
+    }
+}
+
+impl Store {
+    /// Open the database, upgrading it from version 0.1 after making a copy.
+    pub fn open(path: &Path) -> Result<Self, ApiError> {
+        let db = Database::create(path).map_err(|err| match err {
+            redb::DatabaseError::DatabaseAlreadyOpen => {
+                ApiError::new(ErrorCode::AlreadyRunning, "another process uses this data directory")
             }
+            other => StoreError::from(other).into(),
+        })?;
+        let mut store = Self { db };
+        match store.schema_version()? {
+            Some(SCHEMA_VERSION) => {}
+            None => store.write(|tx| {
+                tx.open_table(VALUES)?;
+                tx.open_table(TRANSFERS)?;
+                tx.open_table(META)?.insert("schema_version", SCHEMA_VERSION)?;
+                Ok(())
+            })?,
+            Some(1) => {
+                drop(store);
+                fs::copy(path, path.with_extension("v1.bak"))?;
+                store = Self { db: Database::create(path).map_err(StoreError::from)? };
+                store.upgrade_from_v1()?;
+            }
+            Some(newer) => {
+                let detail = format!("state has version {newer}, this program supports {SCHEMA_VERSION}");
+                return Err(ApiError::new(ErrorCode::NewerData, detail));
+            }
+        }
+        Ok(store)
+    }
+
+    fn schema_version(&self) -> Result<Option<u32>, StoreError> {
+        match self.db.begin_read()?.open_table(META) {
+            Ok(meta) => Ok(meta.get("schema_version")?.map(|version| version.value())),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn write(&self, change: impl FnOnce(&redb::WriteTransaction) -> Result<(), StoreError>) -> Result<(), StoreError> {
+        let tx = self.db.begin_write()?;
+        change(&tx)?;
+        Ok(tx.commit()?)
+    }
+
+    fn get<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, ApiError> {
+        let read = || -> Result<_, StoreError> {
+            let value = self.db.begin_read()?.open_table(VALUES)?.get(key)?;
+            Ok(value.map(|value| serde_json::from_slice(value.value())))
         };
+        // Forgetting the user's devices or settings because of one bad byte would be worse than
+        // not starting.
+        let corrupt = |err| ApiError::new(ErrorCode::StorageFailed, format!("damaged entry {key}: {err}"));
+        read()?.transpose().map_err(corrupt)
+    }
 
-        if let Some(ver) = existing_version {
-            if ver > CURRENT_SCHEMA_VERSION {
-                return Err(CoreError::DbNewerVersion {
-                    found: ver,
-                    supported: CURRENT_SCHEMA_VERSION,
-                });
+    fn put(&self, key: &str, value: &impl Serialize) -> Result<(), ApiError> {
+        let bytes = serde_json::to_vec(value).expect("our own types serialize");
+        Ok(self.write(|tx| Ok(tx.open_table(VALUES)?.insert(key, &*bytes).map(drop)?))?)
+    }
+
+    pub fn roster(&self) -> Result<Option<FleetRoster>, ApiError> {
+        self.get(ROSTER)
+    }
+
+    pub fn save_roster(&self, roster: &FleetRoster) -> Result<(), ApiError> {
+        self.put(ROSTER, roster)
+    }
+
+    pub fn settings(&self) -> Result<Settings, ApiError> {
+        Ok(self.get(SETTINGS)?.unwrap_or_default())
+    }
+
+    pub fn save_settings(&self, settings: &Settings) -> Result<(), ApiError> {
+        self.put(SETTINGS, settings)
+    }
+
+    pub fn blocked(&self) -> Result<HashSet<SpkiHash>, ApiError> {
+        Ok(self.get(BLOCKED)?.unwrap_or_default())
+    }
+
+    pub fn save_blocked(&self, blocked: &HashSet<SpkiHash>) -> Result<(), ApiError> {
+        self.put(BLOCKED, blocked)
+    }
+
+    pub fn known(&self) -> Result<HashMap<SpkiHash, Known>, ApiError> {
+        Ok(self.get(KNOWN)?.unwrap_or_default())
+    }
+
+    pub fn save_known(&self, known: &HashMap<SpkiHash, Known>) -> Result<(), ApiError> {
+        self.put(KNOWN, known)
+    }
+
+    /// Oldest first. Entries that cannot be read are left out.
+    pub fn transfers(&self) -> Result<Vec<Record>, ApiError> {
+        let read = || -> Result<_, StoreError> {
+            let mut records = Vec::new();
+            for entry in self.db.begin_read()?.open_table(TRANSFERS)?.iter()? {
+                records.extend(serde_json::from_slice::<Record>(entry?.1.value()).ok());
             }
-            if ver < CURRENT_SCHEMA_VERSION && existed {
-                // Backup before forward migration (§10.2)
-                let backup = path.with_extension(format!("redb.v{ver}.bak"));
-                let _ = fs::copy(path, backup);
+            Ok(records)
+        };
+        let mut records = read()?;
+        records.sort_by_key(|record| record.transfer.created_at_ms);
+        Ok(records)
+    }
+
+    pub fn save_transfer(&self, record: &Record) -> Result<(), ApiError> {
+        let mut record = record.clone();
+        record.source = record.source.filter(|source| !matches!(source, Source::Text(_)));
+        let bytes = serde_json::to_vec(&record).expect("our own types serialize");
+        let id = &*record.transfer.id;
+        Ok(self.write(|tx| Ok(tx.open_table(TRANSFERS)?.insert(id, &*bytes).map(drop)?))?)
+    }
+
+    pub fn remove_transfers<'a>(&self, ids: impl IntoIterator<Item = &'a str>) -> Result<(), ApiError> {
+        Ok(self.write(|tx| {
+            let mut table = tx.open_table(TRANSFERS)?;
+            for id in ids {
+                table.remove(id)?;
             }
-        }
-
-        {
-            let wtx = db.begin_write().map_err(|e| CoreError::Db(e.to_string()))?;
-            {
-                let mut meta = wtx.open_table(META_TABLE).map_err(|e| CoreError::Db(e.to_string()))?;
-                meta.insert("schema_version", CURRENT_SCHEMA_VERSION)
-                    .map_err(|e| CoreError::Db(e.to_string()))?;
-                let _ = wtx.open_table(KV_JSON_TABLE).map_err(|e| CoreError::Db(e.to_string()))?;
-                let _ = wtx.open_table(HISTORY_TABLE).map_err(|e| CoreError::Db(e.to_string()))?;
-                let _ = wtx.open_table(QUEUE_TABLE).map_err(|e| CoreError::Db(e.to_string()))?;
-            }
-            wtx.commit().map_err(|e| CoreError::Db(e.to_string()))?;
-        }
-
-        Ok(Self {
-            db,
-            path: path.to_path_buf(),
-        })
+            Ok(())
+        })?)
     }
 
-    fn get_json<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Result<Option<T>, CoreError> {
-        let rtx = self.db.begin_read().map_err(|e| CoreError::Db(e.to_string()))?;
-        let table = rtx.open_table(KV_JSON_TABLE).map_err(|e| CoreError::Db(e.to_string()))?;
-        match table.get(key).map_err(|e| CoreError::Db(e.to_string()))? {
-            Some(val) => Ok(Some(serde_json::from_slice(val.value())?)),
-            None => Ok(None),
-        }
-    }
-
-    fn put_json<T: Serialize>(&self, key: &str, value: &T) -> Result<(), CoreError> {
-        let bytes = serde_json::to_vec(value)?;
-        let wtx = self.db.begin_write().map_err(|e| CoreError::Db(e.to_string()))?;
-        {
-            let mut table = wtx
-                .open_table(KV_JSON_TABLE)
-                .map_err(|e| CoreError::Db(e.to_string()))?;
-            table
-                .insert(key, bytes.as_slice())
-                .map_err(|e| CoreError::Db(e.to_string()))?;
-        }
-        wtx.commit().map_err(|e| CoreError::Db(e.to_string()))?;
-        Ok(())
-    }
-
-    pub fn load_roster(&self) -> Result<Option<FleetRoster>, CoreError> {
-        self.get_json(KEY_ROSTER)
-    }
-
-    pub fn save_roster(&self, roster: &FleetRoster) -> Result<(), CoreError> {
-        self.put_json(KEY_ROSTER, roster)
-    }
-
-    pub fn load_settings(&self) -> Result<AppSettings, CoreError> {
-        Ok(self.get_json(KEY_SETTINGS)?.unwrap_or_default())
-    }
-
-    pub fn save_settings(&self, settings: &AppSettings) -> Result<(), CoreError> {
-        self.put_json(KEY_SETTINGS, settings)
-    }
-
-    pub fn load_policy(&self) -> Result<ReceiverPolicyConfig, CoreError> {
-        Ok(self.get_json(KEY_POLICY)?.unwrap_or_default())
-    }
-
-    pub fn save_policy(&self, policy: &ReceiverPolicyConfig) -> Result<(), CoreError> {
-        self.put_json(KEY_POLICY, policy)
-    }
-
-    pub fn load_unicast_cache(&self) -> Result<UnicastProbeCache, CoreError> {
-        Ok(self.get_json(KEY_UNICAST_CACHE)?.unwrap_or_default())
-    }
-
-    pub fn save_unicast_cache(&self, cache: &UnicastProbeCache) -> Result<(), CoreError> {
-        self.put_json(KEY_UNICAST_CACHE, cache)
-    }
-
-    pub fn load_guest_blocklist(&self) -> Result<Vec<SpkiHash>, CoreError> {
-        Ok(self.get_json(KEY_BLOCKLIST)?.unwrap_or_default())
-    }
-
-    pub fn save_guest_blocklist(&self, list: &[SpkiHash]) -> Result<(), CoreError> {
-        self.put_json(KEY_BLOCKLIST, &list)
-    }
-
-    pub fn append_history(&self, rec: &TransferHistoryRecord) -> Result<(), CoreError> {
-        let bytes = serde_json::to_vec(rec)?;
-        let key = format!("{:020}-{}", rec.timestamp_ms, rec.transfer_id_hex);
-        let wtx = self.db.begin_write().map_err(|e| CoreError::Db(e.to_string()))?;
-        {
-            let mut table = wtx
-                .open_table(HISTORY_TABLE)
-                .map_err(|e| CoreError::Db(e.to_string()))?;
-            table
-                .insert(key.as_str(), bytes.as_slice())
-                .map_err(|e| CoreError::Db(e.to_string()))?;
-        }
-        wtx.commit().map_err(|e| CoreError::Db(e.to_string()))?;
-        Ok(())
-    }
-
-    pub fn list_history(&self, limit: usize) -> Result<Vec<TransferHistoryRecord>, CoreError> {
-        let rtx = self.db.begin_read().map_err(|e| CoreError::Db(e.to_string()))?;
-        let table = rtx.open_table(HISTORY_TABLE).map_err(|e| CoreError::Db(e.to_string()))?;
-        let mut items = Vec::new();
-        for entry in table.iter().map_err(|e| CoreError::Db(e.to_string()))?.rev() {
-            let (_, val) = entry.map_err(|e| CoreError::Db(e.to_string()))?;
-            if let Ok(rec) = serde_json::from_slice::<TransferHistoryRecord>(val.value()) {
-                items.push(rec);
-                if items.len() >= limit {
-                    break;
+    fn upgrade_from_v1(&self) -> Result<(), ApiError> {
+        const HISTORY: TableDefinition<&str, &[u8]> = TableDefinition::new("transfer_history");
+        const QUEUE: TableDefinition<&str, &[u8]> = TableDefinition::new("offline_queue");
+        Ok(self.write(|tx| {
+            let parse = |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).unwrap_or_default();
+            let mut records = Vec::new();
+            for (table, convert) in [(HISTORY, from_v1_history as fn(&Value) -> _), (QUEUE, from_v1_queue)] {
+                for entry in tx.open_table(table)?.iter()? {
+                    records.extend(convert(&parse(entry?.1.value())));
                 }
+                tx.delete_table(table)?;
             }
-        }
-        Ok(items)
-    }
-
-    pub fn save_queue_item(&self, item: &OfflineQueueItem) -> Result<(), CoreError> {
-        let bytes = serde_json::to_vec(item)?;
-        let wtx = self.db.begin_write().map_err(|e| CoreError::Db(e.to_string()))?;
-        {
-            let mut table = wtx
-                .open_table(QUEUE_TABLE)
-                .map_err(|e| CoreError::Db(e.to_string()))?;
-            table
-                .insert(item.id.as_str(), bytes.as_slice())
-                .map_err(|e| CoreError::Db(e.to_string()))?;
-        }
-        wtx.commit().map_err(|e| CoreError::Db(e.to_string()))?;
-        Ok(())
-    }
-
-    pub fn remove_queue_item(&self, id: &str) -> Result<bool, CoreError> {
-        let wtx = self.db.begin_write().map_err(|e| CoreError::Db(e.to_string()))?;
-        let removed = {
-            let mut table = wtx
-                .open_table(QUEUE_TABLE)
-                .map_err(|e| CoreError::Db(e.to_string()))?;
-            table
-                .remove(id)
-                .map_err(|e| CoreError::Db(e.to_string()))?
-                .is_some()
-        };
-        wtx.commit().map_err(|e| CoreError::Db(e.to_string()))?;
-        Ok(removed)
-    }
-
-    pub fn list_queue_items(&self) -> Result<Vec<OfflineQueueItem>, CoreError> {
-        let rtx = self.db.begin_read().map_err(|e| CoreError::Db(e.to_string()))?;
-        let table = rtx.open_table(QUEUE_TABLE).map_err(|e| CoreError::Db(e.to_string()))?;
-        let mut items = Vec::new();
-        for entry in table.iter().map_err(|e| CoreError::Db(e.to_string()))? {
-            let (_, val) = entry.map_err(|e| CoreError::Db(e.to_string()))?;
-            if let Ok(item) = serde_json::from_slice::<OfflineQueueItem>(val.value()) {
-                items.push(item);
+            let mut transfers = tx.open_table(TRANSFERS)?;
+            for record in &records {
+                let bytes = serde_json::to_vec(record).expect("our own types serialize");
+                transfers.insert(&*record.transfer.id, &*bytes)?;
             }
+            let mut values = tx.open_table(VALUES)?;
+            let old = |key: &str| -> Result<Value, StoreError> {
+                Ok(values.get(key)?.map(|value| parse(value.value())).unwrap_or_default())
+            };
+            let (app, policy) = (old("app_settings")?, old("receiver_policy")?);
+            let text = |value: &Value| value.as_str().map(str::to_owned);
+            let settings = Settings {
+                // That name was the fallback when none could be found.
+                device_name: text(&app["device_name"]).filter(|name| name != "Nearlane Device"),
+                visibility: serde_json::from_value(app["visibility"].clone()).unwrap_or_default(),
+                // Mobile apps decide on their own, and iOS moves their folders with every update.
+                receive_dir: text(&policy["default_root"])
+                    .filter(|_| !cfg!(any(target_os = "ios", target_os = "android")))
+                    .map(PathBuf::from),
+            };
+            let bytes = serde_json::to_vec(&settings).expect("our own types serialize");
+            values.insert(SETTINGS, &*bytes)?;
+            for key in ["app_settings", "receiver_policy", "unicast_cache"] {
+                values.remove(key)?;
+            }
+            tx.open_table(META)?.insert("schema_version", SCHEMA_VERSION)?;
+            Ok(())
+        })?)
+    }
+}
+
+fn from_v1_history(old: &Value) -> Option<Record> {
+    let text = |key: &str| old[key].as_str().map(str::to_owned);
+    let number = |key: &str| old[key].as_u64().unwrap_or(0);
+    let at = old["timestamp_ms"].as_i64()?;
+    let status = match old["status"].as_str()? {
+        "completed" => Status::Completed,
+        "cancelled" => Status::Cancelled,
+        _ => Status::Failed,
+    };
+    let bytes = number("total_bytes");
+    let transfer = Transfer {
+        id: text("transfer_id_hex")?,
+        direction: if old["direction"] == "send" { Direction::Send } else { Direction::Receive },
+        peer_id: text("peer_spki_hex")?,
+        peer_name: text("peer_name")?,
+        trusted: old["trust_mode"] == "fleet",
+        status,
+        entries_done: number("committed_entries"),
+        entries_total: number("committed_entries") + number("rejected_entries"),
+        bytes_done: if status == Status::Completed { bytes } else { 0 },
+        bytes_total: bytes,
+        rejected: number("rejected_entries"),
+        skipped: number("skipped_entries"),
+        saved: text("dest_path").map(PathBuf::from).into_iter().collect(),
+        ..Transfer::new(at)
+    };
+    Some(Record { transfer, source: None, root: None, folder: None })
+}
+
+fn from_v1_queue(old: &Value) -> Option<Record> {
+    let peer: SpkiHash = serde_json::from_value(old["target_spki_hash"].clone()).ok()?;
+    let files = old["files"].as_array()?.iter();
+    let paths: Vec<_> = files.filter_map(|file| Some(PathBuf::from(file["path"].as_str()?))).collect();
+    let name = |path: &PathBuf| Some(path.file_name()?.to_string_lossy().into_owned());
+    // Version 0.1 never sent what was queued. Files from long ago would come as a surprise now.
+    let created_at_ms = old["created_at_ms"].as_i64()?;
+    let waiting = matches!(old["status"].as_str(), Some("Pending" | "Delivering") | None)
+        && now_unix_ms() - created_at_ms <= MAX_QUEUED_MS;
+    let transfer = Transfer {
+        status: if waiting { Status::Queued } else { Status::Failed },
+        id: hex::encode(serde_json::from_value::<[u8; 16]>(old["transfer_id"].clone()).ok()?),
+        peer_id: peer.to_hex(),
+        peer_name: old["target_device_name"].as_str()?.to_owned(),
+        trusted: true,
+        items: paths.iter().filter_map(name).collect(),
+        can_retry: true,
+        ..Transfer::new(created_at_ms)
+    };
+    Some(Record { transfer, source: Some(Source::Files { paths, follow_symlinks: false }), root: None, folder: None })
+}
+
+impl Transfer {
+    pub(crate) fn new(created_at_ms: i64) -> Self {
+        Self {
+            id: String::new(),
+            direction: Direction::Send,
+            kind: TransferKind::Files,
+            peer_id: String::new(),
+            peer_name: String::new(),
+            trusted: false,
+            status: Status::Queued,
+            error: None,
+            items: Vec::new(),
+            entries_done: 0,
+            entries_total: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+            bytes_per_sec: 0,
+            rejected: 0,
+            skipped: 0,
+            saved: Vec::new(),
+            code: None,
+            can_retry: false,
+            created_at_ms,
+            updated_at_ms: created_at_ms,
         }
-        Ok(items)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
-    use tempfile::TempDir;
+
+    /// Write entries as version 0.1.4 did.
+    fn v1(path: &Path, tables: &[(&str, &[(&str, Value)])]) {
+        let db = Database::create(path).unwrap();
+        let tx = db.begin_write().unwrap();
+        tx.open_table(META).unwrap().insert("schema_version", 1).unwrap();
+        for (name, entries) in tables {
+            let mut table = tx.open_table(TableDefinition::<&str, &[u8]>::new(name)).unwrap();
+            for (key, value) in *entries {
+                table.insert(*key, &*serde_json::to_vec(value).unwrap()).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
 
     #[test]
-    fn rejects_newer_schema_version_explicitly() {
-        let tmp = TempDir::new().unwrap();
-        let db_path = tmp.path().join("state.redb");
-        {
-            let db = Database::create(&db_path).unwrap();
-            let wtx = db.begin_write().unwrap();
-            {
-                let mut meta = wtx.open_table(META_TABLE).unwrap();
-                meta.insert("schema_version", CURRENT_SCHEMA_VERSION + 5).unwrap();
-            }
-            wtx.commit().unwrap();
+    fn version_1_keeps_settings_history_and_waiting_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        let peer = SpkiHash([7; 32]);
+        let sent = json!({
+            "transfer_id_hex": "aa", "direction": "send", "peer_name": "Studio", "peer_spki_hex": peer.to_hex(),
+            "trust_mode": "fleet", "status": "completed", "total_bytes": 10, "committed_entries": 2,
+            "rejected_entries": 1, "skipped_entries": 0, "timestamp_ms": 5, "dest_path": null,
+        });
+        let waiting = json!({
+            "id": "x", "transfer_id": vec![1; 16], "target_spki_hash": peer, "target_device_name": "Phone",
+            "files": [{ "path": "/a/b.txt", "size": 1, "mtime_ns": 0, "is_dir": false }],
+            "created_at_ms": now_unix_ms(), "status": "Pending",
+        });
+        let mut forgotten = waiting.clone();
+        (forgotten["transfer_id"], forgotten["created_at_ms"]) = (json!(vec![2; 16]), json!(6));
+        let mut failed = waiting.clone();
+        (failed["transfer_id"], failed["status"]) = (json!(vec![3; 16]), json!("Failed"));
+        v1(
+            &path,
+            &[
+                (
+                    "kv_json",
+                    &[
+                        (
+                            "app_settings",
+                            json!({ "device_name": "Desk", "visibility": "FleetOnly", "listen_port": 53318 }),
+                        ),
+                        ("receiver_policy", json!({ "default_root": "/files", "delivery_roots": [] })),
+                        ("guest_blocklist", json!([peer])),
+                    ],
+                ),
+                ("transfer_history", &[("1", sent), ("2", json!("damaged"))]),
+                ("offline_queue", &[("1", waiting), ("2", forgotten), ("3", failed)]),
+            ],
+        );
+
+        let store = Store::open(&path).ok().unwrap();
+        let settings = store.settings().unwrap();
+        assert_eq!(settings.device_name.as_deref(), Some("Desk"));
+        assert_eq!(settings.visibility, Visibility::FleetOnly);
+        assert_eq!(settings.receive_dir, Some("/files".into()));
+        assert_eq!(store.blocked().unwrap(), HashSet::from([peer]));
+        let transfers = store.transfers().unwrap();
+        let [sent, forgotten, rest @ ..] = &transfers[..] else { panic!("{transfers:?}") };
+        let (failed, waiting) = if rest[0].transfer.id == "03".repeat(16) { (0, 1) } else { (1, 0) };
+        let (failed, waiting) = (&rest[failed], &rest[waiting]);
+        // Nobody expects these to arrive any more, but they can be sent again.
+        for record in [forgotten, failed] {
+            assert_eq!((record.transfer.status, record.transfer.can_retry), (Status::Failed, true));
         }
-        let err = StateStore::open(&db_path).err().expect("must fail on newer schema");
-        assert!(matches!(err, CoreError::DbNewerVersion { .. }));
+        assert_eq!(
+            (sent.transfer.status, sent.transfer.rejected, &*sent.transfer.peer_name),
+            (Status::Completed, 1, "Studio")
+        );
+        assert_eq!((waiting.transfer.status, &waiting.transfer.items[..]), (Status::Queued, &["b.txt".to_owned()][..]));
+        let paths = vec!["/a/b.txt".into()];
+        assert_eq!(waiting.source, Some(Source::Files { paths, follow_symlinks: false }));
+
+        // The copy still opens with the old version, and the upgrade happens once.
+        drop(store);
+        let copy = Database::create(path.with_extension("v1.bak")).unwrap();
+        let version =
+            copy.begin_read().unwrap().open_table(META).unwrap().get("schema_version").unwrap().unwrap().value();
+        assert_eq!(version, 1);
+        assert_eq!(Store::open(&path).ok().unwrap().transfers().unwrap(), transfers);
+    }
+
+    #[test]
+    fn data_of_a_newer_version_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        drop(Store::open(&path).ok().unwrap());
+        let db = Database::create(&path).unwrap();
+        let tx = db.begin_write().unwrap();
+        tx.open_table(META).unwrap().insert("schema_version", SCHEMA_VERSION + 1).unwrap();
+        tx.commit().unwrap();
+        drop(db);
+        assert_eq!(Store::open(&path).err().unwrap().code, ErrorCode::NewerData);
     }
 }

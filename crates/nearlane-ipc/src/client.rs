@@ -1,118 +1,83 @@
-//! Local IPC Client over Unix Domain Socket (macOS/Linux) or Named Pipe (Windows) (§4.4).
+use std::path::{Path, PathBuf};
 
-use std::path::Path;
-
-use nearlane_proto::{MAX_CONTROL_FRAME_BYTES, read_envelope_async};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-
-use crate::IpcError;
-use crate::protocol::{
-    IPC_MAJOR, IPC_MINOR, IpcEventEnvelope, IpcHello, IpcRequest, IpcResponse, decode_ipc_event,
-    decode_ipc_hello, decode_ipc_response, encode_ipc_hello, encode_ipc_request, ipc_frame_type,
-};
+use nearlane_core::{ApiError, ErrorCode, Request, Snapshot};
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[cfg(unix)]
-type PlatformStream = tokio::net::UnixStream;
-
+type Stream = tokio::net::UnixStream;
 #[cfg(windows)]
-type PlatformStream = tokio::net::windows::named_pipe::NamedPipeClient;
+type Stream = tokio::net::windows::named_pipe::NamedPipeClient;
 
-pub struct IpcClient {
-    stream: PlatformStream,
-    pub server_major: u16,
-    pub server_minor: u16,
+pub struct Client {
+    stream: BufReader<Stream>,
+    endpoint: PathBuf,
 }
 
-impl IpcClient {
-    pub async fn connect(endpoint: &Path, client_name: &str) -> Result<Self, IpcError> {
-        Self::connect_with_version(endpoint, client_name, IPC_MAJOR, IPC_MINOR).await
+impl Client {
+    pub async fn connect(endpoint: &Path) -> Result<Self, ApiError> {
+        let stream = open(endpoint).await.map_err(|err| ApiError::new(ErrorCode::NotRunning, err.to_string()))?;
+        Ok(Self { stream: BufReader::new(stream), endpoint: endpoint.to_owned() })
     }
 
-    pub async fn connect_with_version(
-        endpoint: &Path,
-        client_name: &str,
-        major: u16,
-        minor: u16,
-    ) -> Result<Self, IpcError> {
-        #[cfg(unix)]
-        let stream = tokio::net::UnixStream::connect(endpoint).await?;
+    /// Connect again, for example after giving up on a call.
+    pub async fn reconnect(&mut self) -> Result<(), ApiError> {
+        *self = Self::connect(&self.endpoint).await?;
+        Ok(())
+    }
 
-        #[cfg(windows)]
-        let stream = {
-            const ERROR_PIPE_BUSY: i32 = 231;
-            let mut attempt = 0u32;
-            loop {
-                match tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint) {
-                    Ok(s) => break s,
-                    Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempt < 15 => {
-                        attempt += 1;
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                    }
-                    Err(e) => return Err(e.into()),
+    pub async fn call(&mut self, request: &Request) -> Result<Value, ApiError> {
+        let mut line = serde_json::to_vec(request).map_err(invalid)?;
+        line.push(b'\n');
+        let mut reply = Vec::new();
+        let exchange = async {
+            self.stream.write_all(&line).await?;
+            self.stream.flush().await?;
+            self.stream.read_until(b'\n', &mut reply).await
+        };
+        match exchange.await {
+            // Versions up to 0.1.4 spoke another language and hang up.
+            Ok(0) => Err(ApiError::new(ErrorCode::VersionMismatch, "the background service did not understand")),
+            Err(err) => Err(ApiError::new(ErrorCode::NotRunning, err.to_string())),
+            Ok(_) => {
+                let mut reply: Value = serde_json::from_slice(&reply).map_err(invalid)?;
+                match reply.get_mut("error") {
+                    Some(error) => Err(serde_json::from_value(error.take()).map_err(invalid)?),
+                    None => Ok(reply["ok"].take()),
                 }
             }
-        };
-
-        Self::handshake(stream, client_name, major, minor).await
-    }
-
-    async fn handshake(
-        mut stream: PlatformStream,
-        client_name: &str,
-        major: u16,
-        minor: u16,
-    ) -> Result<Self, IpcError> {
-        let hello = IpcHello {
-            ipc_major: major,
-            ipc_minor: minor,
-            client_name: client_name.to_string(),
-        };
-        stream.write_all(&encode_ipc_hello(&hello)?).await?;
-
-        let raw = read_envelope_async(&mut stream, MAX_CONTROL_FRAME_BYTES)
-            .await?
-            .ok_or(nearlane_proto::ProtoError::UnexpectedEof)?;
-        if raw.frame_type != ipc_frame_type::HELLO {
-            return Err(IpcError::Rpc("expected IpcHello from daemon".into()));
         }
-        let srv = decode_ipc_hello(&raw)?;
-        Ok(Self {
-            stream,
-            server_major: srv.ipc_major,
-            server_minor: srv.ipc_minor,
-        })
     }
 
-    pub async fn call(&mut self, req: &IpcRequest) -> Result<IpcResponse, IpcError> {
-        call_over_stream(&mut self.stream, req).await
-    }
-
-    pub async fn next_event(&mut self) -> Result<Option<IpcEventEnvelope>, IpcError> {
-        let Some(raw) = read_envelope_async(&mut self.stream, MAX_CONTROL_FRAME_BYTES).await?
-        else {
-            return Ok(None);
-        };
-        if raw.frame_type == ipc_frame_type::EVENT {
-            Ok(Some(decode_ipc_event(&raw)?))
-        } else {
-            Ok(None)
-        }
+    /// The current state, or the next one after `revision`.
+    pub async fn snapshot(&mut self, after: Option<u64>) -> Result<Snapshot, ApiError> {
+        let request = after.map_or(Request::Snapshot, |revision| Request::Wait { revision });
+        serde_json::from_value(self.call(&request).await?).map_err(invalid)
     }
 }
 
-async fn call_over_stream<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
-    req: &IpcRequest,
-) -> Result<IpcResponse, IpcError> {
-    stream.write_all(&encode_ipc_request(req)?).await?;
-    let raw = read_envelope_async(stream, MAX_CONTROL_FRAME_BYTES)
-        .await?
-        .ok_or(nearlane_proto::ProtoError::UnexpectedEof)?;
-    if raw.frame_type != ipc_frame_type::RESPONSE {
-        return Err(IpcError::Rpc(format!(
-            "unexpected IPC frame type 0x{:x}",
-            raw.frame_type
-        )));
+fn invalid(err: serde_json::Error) -> ApiError {
+    ApiError::new(ErrorCode::Internal, err.to_string())
+}
+
+#[cfg(unix)]
+async fn open(endpoint: &Path) -> std::io::Result<Stream> {
+    let stream = Stream::connect(endpoint).await?;
+    match crate::is_same_user(&stream) {
+        true => Ok(stream),
+        false => Err(std::io::Error::other("the service belongs to another user")),
     }
-    Ok(decode_ipc_response(&raw)?)
+}
+
+#[cfg(windows)]
+async fn open(endpoint: &Path) -> std::io::Result<Stream> {
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let mut attempts = 0;
+    loop {
+        match tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint) {
+            Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 50 => attempts += 1,
+            result => return result,
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }

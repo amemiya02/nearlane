@@ -1,0 +1,115 @@
+<ContentDialog
+    x:Class="Nearlane.App.PairingDialog"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:Nearlane.App"
+    Title="{x:Bind local:Words.PairTitle}"
+    CloseButtonText="{x:Bind local:Words.ActionClose}"
+    Style="{StaticResource DefaultContentDialogStyle}">
+
+    <ScrollViewer>
+        <StackPanel Width="340" Spacing="{StaticResource SpaceInset}">
+            <InfoBar
+                IsClosable="False"
+                IsOpen="{x:Bind local:PairingDialog.IsSet(Model.Failure), Mode=OneWay}"
+                Message="{x:Bind Model.Failure, Mode=OneWay}"
+                Severity="Error" />
+
+            <!-- Two ways to begin -->
+            <StackPanel x:Name="Choice" Spacing="{StaticResource SpaceInset}">
+                <TextBlock Style="{StaticResource Quiet}" Text="{x:Bind local:Words.PairIntro}" />
+                <SelectorBar x:Name="Ways" SelectionChanged="ChangeWay">
+                    <SelectorBarItem x:Name="ShowWay" Text="{x:Bind local:Words.PairShow}" />
+                    <SelectorBarItem x:Name="EnterWay" Text="{x:Bind local:Words.PairEnter}" />
+                </SelectorBar>
+
+                <StackPanel x:Name="ShowPanel" Spacing="{StaticResource SpaceInset}">
+                    <!-- White in dark mode too, or cameras do not recognise it. -->
+                    <Grid
+                        Width="220"
+                        Height="220"
+                        Padding="{StaticResource CardPadding}"
+                        Background="White"
+                        CornerRadius="{ThemeResource OverlayCornerRadius}">
+                        <Image x:Name="Picture" AutomationProperties.Name="{x:Bind local:Words.PairShow}" />
+                        <ProgressRing x:Name="PictureRing" />
+                        <TextBlock
+                            x:Name="Expired"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center"
+                            Foreground="Black"
+                            HorizontalTextAlignment="Center"
+                            Style="{StaticResource BodyTextBlockStyle}"
+                            Text="{x:Bind local:Words.PairExpired}" />
+                    </Grid>
+                    <TextBlock HorizontalTextAlignment="Center" Style="{StaticResource Quiet}" Text="{x:Bind local:Words.PairShowHint}" />
+                    <Button
+                        x:Name="Renew"
+                        HorizontalAlignment="Center"
+                        Click="{x:Bind Renewed}"
+                        Content="{x:Bind local:Words.PairRenew}"
+                        Style="{StaticResource AccentButtonStyle}" />
+                    <Button
+                        x:Name="CopyLink"
+                        HorizontalAlignment="Center"
+                        Click="{x:Bind Copy}"
+                        Content="{x:Bind local:Words.PairCopyLink}" />
+                </StackPanel>
+
+                <StackPanel x:Name="EnterPanel" Spacing="{StaticResource SpaceInset}">
+                    <TextBox
+                        x:Name="Link"
+                        AutomationProperties.Name="{x:Bind local:Words.PairEnterField}"
+                        IsSpellCheckEnabled="False"
+                        KeyDown="StartByKey"
+                        PlaceholderText="{x:Bind local:Words.PairEnterField}"
+                        TextChanged="{x:Bind Refresh}" />
+                    <TextBlock Style="{StaticResource Quiet}" Text="{x:Bind local:Words.PairEnterHint}" />
+                    <Button
+                        x:Name="Start"
+                        Click="{x:Bind StartWithLink}"
+                        Content="{x:Bind local:Words.PairStart}"
+                        Style="{StaticResource AccentButtonStyle}" />
+                </StackPanel>
+            </StackPanel>
+
+            <!-- How it is going -->
+            <StackPanel
+                x:Name="Attempt"
+                MinHeight="220"
+                VerticalAlignment="Center"
+                Spacing="{StaticResource SpaceGroup}">
+                <ProgressRing x:Name="Busy" />
+                <FontIcon
+                    x:Name="Paired"
+                    FontSize="40"
+                    Foreground="{ThemeResource SystemFillColorSuccessBrush}"
+                    Glyph="&#xE73E;" />
+                <FontIcon
+                    x:Name="Failed"
+                    FontSize="40"
+                    Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                    Glyph="&#xE783;" />
+                <TextBlock
+                    x:Name="Status"
+                    AutomationProperties.LiveSetting="Assertive"
+                    HorizontalTextAlignment="Center"
+                    Style="{StaticResource BodyStrongTextBlockStyle}" />
+                <TextBlock x:Name="Code" HorizontalTextAlignment="Center" Style="{StaticResource Code}" />
+                <StackPanel
+                    x:Name="Compare"
+                    HorizontalAlignment="Center"
+                    Orientation="Horizontal"
+                    Spacing="{StaticResource SpaceNear}">
+                    <Button Click="{x:Bind Differ}" Content="{x:Bind local:Words.PairCompareDiffer}" />
+                    <Button Click="{x:Bind Match}" Content="{x:Bind local:Words.PairCompareMatch}" Style="{StaticResource AccentButtonStyle}" />
+                </StackPanel>
+                <Button
+                    x:Name="Retry"
+                    HorizontalAlignment="Center"
+                    Click="{x:Bind Differ}"
+                    Content="{x:Bind local:Words.ActionRetry}" />
+            </StackPanel>
+        </StackPanel>
+    </ScrollViewer>
+</ContentDialog>

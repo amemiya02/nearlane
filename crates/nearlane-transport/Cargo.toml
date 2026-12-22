@@ -7,21 +7,19 @@ license.workspace = true
 [dependencies]
 blake3.workspace = true
 bytes.workspace = true
-hex.workspace = true
-libc.workspace = true
+if-addrs.workspace = true
 nearlane-identity.workspace = true
 nearlane-proto.workspace = true
 nearlane-storage.workspace = true
 parking_lot.workspace = true
 quinn.workspace = true
-quinn-proto.workspace = true
 rand.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
+serde.workspace = true
 socket2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

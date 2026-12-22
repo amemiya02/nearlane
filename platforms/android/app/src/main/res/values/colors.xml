@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- For notifications. The interface has its colours in Theme.kt. -->
+    <color name="accent">#D93B18</color>
+</resources>

@@ -1,5 +1,5 @@
 //! Unified Cross-Platform Path Security Rules, Unicode NFC+Casefold Collision Detection,
-//! and Display Spoofing Defenses (§6.4).
+//! and Display Spoofing Defenses.
 
 use std::collections::HashSet;
 
@@ -8,6 +8,8 @@ use unicode_normalization::UnicodeNormalization;
 
 pub const MAX_REL_PATH_BYTES: usize = 4096;
 pub const MAX_SEGMENT_BYTES: usize = 255;
+/// Starts the name of the folder that holds a transfer until it is complete. Never localized.
+pub const STAGING_DIR_PREFIX: &str = ".nearlane-staging-";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PathRuleError {
@@ -31,13 +33,17 @@ pub enum PathRuleError {
     TrailingSpaceOrDot,
     #[error("colon ':' in segment forbidden")]
     ColonForbidden,
+    #[error("character {0:?} cannot be stored on this device")]
+    UnstorableCharacter(char),
+    #[error("the name is reserved for unfinished transfers")]
+    ReservedName,
     #[error("Unicode NFC + case-fold collision within session")]
     SessionCollision,
 }
 
 const WINDOWS_RESERVED_BASES: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-    "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CON", "PRN", "AUX", "NUL", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT0",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
 fn is_windows_reserved(segment: &str) -> bool {
@@ -46,7 +52,11 @@ fn is_windows_reserved(segment: &str) -> bool {
     WINDOWS_RESERVED_BASES.contains(&upper.as_str())
 }
 
-/// Validate a wire-protocol relative path (always `/`-separated) under unified §6.4 rules.
+fn is_staging_dir(segment: &str) -> bool {
+    canonical_collision_key(segment).starts_with(STAGING_DIR_PREFIX)
+}
+
+/// Validate a wire-protocol relative path (always `/`-separated).
 ///
 /// Returns the validated list of path segments if valid.
 pub fn validate_rel_path(rel_path: &str) -> Result<Vec<&str>, PathRuleError> {
@@ -80,23 +90,65 @@ pub fn validate_rel_path(rel_path: &str) -> Result<Vec<&str>, PathRuleError> {
         if seg.ends_with(' ') || seg.ends_with('.') {
             return Err(PathRuleError::TrailingSpaceOrDot);
         }
+        // Older senders do not make names portable, so only refuse what this device cannot store.
+        if cfg!(windows)
+            && let Some(c) = seg.chars().find(|c| is_unportable(*c))
+        {
+            return Err(PathRuleError::UnstorableCharacter(c));
+        }
         if is_windows_reserved(seg) {
             return Err(PathRuleError::WindowsReservedName(seg.to_string()));
         }
         segments.push(seg);
     }
-    if segments.is_empty() {
-        return Err(PathRuleError::EmptyPath);
+    if is_staging_dir(segments[0]) {
+        return Err(PathRuleError::ReservedName);
     }
     Ok(segments)
 }
 
-/// Compute canonical session collision key: Unicode NFC normalized + Unicode lowercase fold (§6.4).
+/// Characters at least one supported platform refuses in file names.
+fn is_unportable(c: char) -> bool {
+    c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\' | '/')
+}
+
+/// Turn a local file name into one every platform can store, changing as little as possible.
+///
+/// Senders apply this so that `Q3: plan?.txt` arrives as `Q3_ plan_.txt` instead of being rejected.
+pub fn portable_name(name: &str) -> String {
+    let mut out: String = name.chars().map(|c| if is_unportable(c) { '_' } else { c }).collect();
+    if out.is_empty() || out.ends_with([' ', '.']) {
+        out.push('_');
+    }
+    if is_windows_reserved(&out) || is_staging_dir(&out) {
+        out.insert(0, '_');
+    }
+    if out.len() > MAX_SEGMENT_BYTES { with_suffix(&out, "_", false) } else { out }
+}
+
+/// `photo.jpg` -> `photo (2).jpg`, `folder` -> `folder (2)`. The suffix is never localized.
+pub fn increment_conflict_name(original: &str, attempt: u32, is_dir: bool) -> String {
+    with_suffix(original, &format!(" ({attempt})"), is_dir)
+}
+
+/// Add `suffix` before the extension, cutting the name if the result would get too long to store.
+fn with_suffix(name: &str, suffix: &str, is_dir: bool) -> String {
+    // The extension decides which app opens the file. What is longer than this is not one.
+    let (stem, ext) = match name.rfind('.') {
+        Some(dot) if !is_dir && dot > 0 && (2..=17).contains(&(name.len() - dot)) => name.split_at(dot),
+        _ => (name, ""),
+    };
+    let room = MAX_SEGMENT_BYTES - suffix.len() - ext.len();
+    format!("{}{suffix}{ext}", &stem[..stem.floor_char_boundary(room)])
+}
+
+/// What two names have in common if a file system may take them for the same: Unicode case folding,
+/// approximated by going through upper case, on a normalized form. The first step is for `ẞ`, which
+/// upper case would leave as it is.
 pub fn canonical_collision_key(rel_path: &str) -> String {
-    rel_path
-        .nfc()
-        .flat_map(|c| c.to_lowercase())
-        .collect::<String>()
+    let upper = rel_path.nfd().flat_map(char::to_lowercase).flat_map(char::to_uppercase);
+    let folded = upper.flat_map(char::to_lowercase);
+    folded.nfc().collect()
 }
 
 /// Tracks validated relative paths in a session to reject case-insensitive / NFC collisions.
@@ -116,63 +168,70 @@ impl SessionPathRegistry {
     }
 }
 
-/// Returns true if `c` is a Unicode bidirectional control character used in filename spoofing (e.g. RLO).
-#[inline]
-pub fn is_bidi_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{061C}'
-    )
-}
-
-/// Format a filename for safe UI display (§6.4):
-/// - Preserves ZWJ (`\u{200D}`) so emoji & Indic/Arabic scripts render intact.
-/// - Escapes bidi override controls into visible `[U+XXXX]` markers to prevent RLO extension spoofing.
-pub fn format_display_filename(raw_name: &str) -> String {
-    let mut out = String::with_capacity(raw_name.len());
-    for c in raw_name.chars() {
-        if is_bidi_control(c) {
-            out.push_str(&format!("[U+{:04X}]", c as u32));
-        } else if c.is_control() {
-            out.push_str(&format!("[U+{:04X}]", c as u32));
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// Split a filename into `(stem_for_display, extension_lowercase)` so confirmation UIs display the
-/// extension separately outside the filename (§6.4).
-pub fn split_display_extension(raw_name: &str) -> (String, Option<String>) {
-    let safe = format_display_filename(raw_name);
-    if let Some((stem, ext)) = safe.rsplit_once('.') {
-        if !stem.is_empty() && !ext.is_empty() {
-            return (stem.to_string(), Some(ext.to_ascii_lowercase()));
-        }
-    }
-    (safe, None)
-}
-
-/// Executable & script extensions that must be highlighted in Guest UI and ALWAYS quarantined (§6.4, §6.7).
+/// Programs and scripts. The user is warned about them, and they are always marked as downloaded.
 const EXECUTABLE_EXTENSIONS: &[&str] = &[
-    "exe", "msi", "msp", "bat", "cmd", "com", "scr", "pif", "ps1", "psm1", "vbs", "vbe", "js",
-    "jse", "wsf", "wsh", "hta", "cpl", "dll", "sys", "reg", "lnk", "app", "dmg", "pkg", "mpkg",
-    "command", "tool", "action", "workflow", "scpt", "applescript", "dylib", "so", "sh", "bash",
-    "zsh", "fish", "csh", "ksh", "run", "bin", "elf", "appimage", "deb", "rpm", "desktop", "apk",
-    "ipa", "jar", "py", "pyc", "rb", "pl", "php",
+    "exe",
+    "msi",
+    "msp",
+    "bat",
+    "cmd",
+    "com",
+    "scr",
+    "pif",
+    "ps1",
+    "psm1",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "wsh",
+    "hta",
+    "cpl",
+    "dll",
+    "sys",
+    "reg",
+    "lnk",
+    "app",
+    "dmg",
+    "pkg",
+    "mpkg",
+    "command",
+    "tool",
+    "action",
+    "workflow",
+    "scpt",
+    "applescript",
+    "dylib",
+    "so",
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "csh",
+    "ksh",
+    "run",
+    "bin",
+    "elf",
+    "appimage",
+    "deb",
+    "rpm",
+    "desktop",
+    "apk",
+    "ipa",
+    "jar",
+    "py",
+    "pyc",
+    "rb",
+    "pl",
+    "php",
 ];
 
 pub fn is_executable_filename(name: &str) -> bool {
-    let (_, ext) = split_display_extension(name);
-    match ext {
-        Some(e) => EXECUTABLE_EXTENSIONS.contains(&e.as_str()),
-        None => false,
-    }
+    // Invisible characters at the end do not make it harmless.
+    let name = name.trim_end_matches(|c: char| !c.is_ascii_graphic());
+    let extension = name.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase());
+    extension.is_some_and(|extension| EXECUTABLE_EXTENSIONS.contains(&&*extension))
 }
 
 #[cfg(test)]
@@ -203,33 +262,71 @@ mod tests {
         let mut reg = SessionPathRegistry::default();
         // NFC 'é' vs NFD 'e' + combining acute accent
         assert!(reg.register("caf\u{00E9}.txt").is_ok());
-        assert_eq!(
-            reg.register("cafe\u{0301}.txt"),
-            Err(PathRuleError::SessionCollision)
-        );
+        assert_eq!(reg.register("cafe\u{0301}.txt"), Err(PathRuleError::SessionCollision));
         // Case collision
         assert!(reg.register("Report.PDF").is_ok());
-        assert_eq!(
-            reg.register("report.pdf"),
-            Err(PathRuleError::SessionCollision)
-        );
+        assert_eq!(reg.register("report.pdf"), Err(PathRuleError::SessionCollision));
+        // Lower case alone would keep these apart.
+        assert!(reg.register("\u{3c3}.txt").is_ok());
+        assert_eq!(reg.register("\u{3c2}.txt"), Err(PathRuleError::SessionCollision));
+        assert!(reg.register("STRA\u{1e9e}E").is_ok());
+        assert_eq!(reg.register("stra\u{df}e"), Err(PathRuleError::SessionCollision));
     }
 
     #[test]
-    fn bidi_spoofing_escaped_while_zwj_preserved() {
-        // RLO attack: "invoice_\u{202E}fdp.exe" visually looks like "invoice_exe.pdf"
-        let spoof = "invoice_\u{202E}fdp.exe";
-        let display = format_display_filename(spoof);
-        assert!(display.contains("[U+202E]"));
-        assert!(is_executable_filename(spoof));
+    fn programs_are_recognized_in_disguise() {
+        // The first one is displayed as "invoice_exe.pdf".
+        for program in ["invoice_\u{202e}fdp.exe", "Setup.EXE", "run.sh\u{202c}", "a.pdf.scr"] {
+            assert!(is_executable_filename(program), "{program}");
+        }
+        for harmless in ["family_👩\u{200d}👧.png", "exe", "notes.exe.txt"] {
+            assert!(!is_executable_filename(harmless), "{harmless}");
+        }
+    }
 
-        // Family emoji with ZWJ preserved intact
-        let emoji = "family_👩\u{200D}👧.png";
-        assert_eq!(format_display_filename(emoji), emoji);
-        assert!(!is_executable_filename(emoji));
+    #[test]
+    fn portable_names_change_only_what_they_must() {
+        for (raw, want) in [
+            ("photo.jpg", "photo.jpg"),
+            ("Q3: plan?.txt", "Q3_ plan_.txt"),
+            ("notes. ", "notes. _"),
+            ("aux.c", "_aux.c"),
+            ("a\\b\n.md", "a_b_.md"),
+            ("", "_"),
+            (".Nearlane-staging-1", "_.Nearlane-staging-1"),
+        ] {
+            assert_eq!(portable_name(raw), want);
+        }
+        let long = portable_name(&format!("{}.jpeg", "é".repeat(300)));
+        assert!(long.len() <= MAX_SEGMENT_BYTES && long.ends_with("_.jpeg"));
+    }
+
+    #[test]
+    fn conflict_names_keep_the_extension() {
+        assert_eq!(increment_conflict_name("a.tar.gz", 2, false), "a.tar (2).gz");
+        assert_eq!(increment_conflict_name(".env", 2, false), ".env (2)");
+        assert_eq!(increment_conflict_name("v1.2", 3, true), "v1.2 (3)");
+        // Names stay storable, and different from the original.
+        for long in [format!("{}.jpeg", "é".repeat(125)), "x".repeat(255)] {
+            let name = increment_conflict_name(&long, 12, false);
+            assert!(name.len() <= 255 && name.contains(" (12)"), "{name}");
+            assert_eq!(name.ends_with(".jpeg"), long.ends_with(".jpeg"));
+        }
     }
 
     proptest! {
+        #[test]
+        fn portable_names_are_always_accepted(s in ".{0,400}") {
+            let name = portable_name(&s);
+            prop_assert!(validate_rel_path(&name).is_ok(), "{name:?}");
+            prop_assert!(!name.chars().any(is_unportable));
+            prop_assert_eq!(portable_name(&name), name.clone(), "must be idempotent");
+            // Neither is another one with the same name refused, nor taken for the first.
+            let other = increment_conflict_name(&name, 2, false);
+            prop_assert!(validate_rel_path(&other).is_ok(), "{other:?}");
+            prop_assert_ne!(canonical_collision_key(&other), canonical_collision_key(&name));
+        }
+
         #[test]
         fn valid_paths_never_contain_traversal_or_separators(s in ".*") {
             if let Ok(segs) = validate_rel_path(&s) {

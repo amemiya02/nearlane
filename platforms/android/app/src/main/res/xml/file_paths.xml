@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
-    <external-files-path name="ext_downloads" path="Download/" />
-    <external-files-path name="ext_root" path="." />
-    <files-path name="internal_files" path="." />
+    <external-path name="received" path="Download/Nearlane/" />
+    <!-- Without access to the folder above, and in versions up to 0.1.4. -->
+    <external-files-path name="own" path="Download/Nearlane/" />
 </paths>

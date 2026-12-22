@@ -1,4 +1,4 @@
-//! QR SPKI Pinning + 128-bit One-Time Token & 6-digit SAS Pairing Session (§5.1).
+//! QR SPKI Pinning + 128-bit One-Time Token & 6-digit SAS Pairing Session.
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -10,9 +10,9 @@ use rand::rngs::OsRng;
 
 use crate::keys::{IdentityError, SpkiHash};
 
-/// Pairing window lifetime: 120 seconds (§5.1).
+/// Pairing window lifetime: 120 seconds.
 pub const PAIRING_TTL: Duration = Duration::from_secs(120);
-/// Maximum failed pairing attempts before automatic closure (§5.1).
+/// Maximum failed pairing attempts before automatic closure.
 pub const PAIRING_MAX_FAILURES: u32 = 3;
 
 /// Parsed QR pairing payload (`nearlane://pair?v=1&spki=...&token=...&addrs=...`).
@@ -29,13 +29,7 @@ impl QrPairingPayload {
         let spki_b64 = URL_SAFE_NO_PAD.encode(self.spki_hash.0);
         let tok_b64 = URL_SAFE_NO_PAD.encode(self.one_time_token);
         let addrs: Vec<String> = self.addr_hints.iter().map(|a| a.to_string()).collect();
-        format!(
-            "nearlane://pair?v={}&spki={}&token={}&addrs={}",
-            self.version,
-            spki_b64,
-            tok_b64,
-            addrs.join(",")
-        )
+        format!("nearlane://pair?v={}&spki={}&token={}&addrs={}", self.version, spki_b64, tok_b64, addrs.join(","))
     }
 
     pub fn parse_uri(uri: &str) -> Result<Self, IdentityError> {
@@ -53,15 +47,11 @@ impl QrPairingPayload {
             };
             match k {
                 "v" => {
-                    version = Some(
-                        v.parse::<u16>()
-                            .map_err(|_| IdentityError::Pairing("invalid version".into()))?,
-                    );
+                    version = Some(v.parse::<u16>().map_err(|_| IdentityError::Pairing("invalid version".into()))?);
                 }
                 "spki" => {
-                    let bytes = URL_SAFE_NO_PAD
-                        .decode(v)
-                        .map_err(|_| IdentityError::Pairing("invalid spki base64".into()))?;
+                    let bytes =
+                        URL_SAFE_NO_PAD.decode(v).map_err(|_| IdentityError::Pairing("invalid spki base64".into()))?;
                     if bytes.len() != 32 {
                         return Err(IdentityError::Pairing("spki hash must be 32 bytes".into()));
                     }
@@ -70,9 +60,8 @@ impl QrPairingPayload {
                     spki = Some(SpkiHash(arr));
                 }
                 "token" => {
-                    let bytes = URL_SAFE_NO_PAD
-                        .decode(v)
-                        .map_err(|_| IdentityError::Pairing("invalid token base64".into()))?;
+                    let bytes =
+                        URL_SAFE_NO_PAD.decode(v).map_err(|_| IdentityError::Pairing("invalid token base64".into()))?;
                     if bytes.len() != 16 {
                         return Err(IdentityError::Pairing("token must be 16 bytes".into()));
                     }
@@ -119,12 +108,7 @@ impl PairingWindow {
         let mut token = [0u8; 16];
         OsRng.fill_bytes(&mut token);
         Self {
-            payload: QrPairingPayload {
-                version: 1,
-                spki_hash: local_spki_hash,
-                one_time_token: token,
-                addr_hints,
-            },
+            payload: QrPairingPayload { version: 1, spki_hash: local_spki_hash, one_time_token: token, addr_hints },
             created_at: Instant::now(),
             ttl: PAIRING_TTL,
             failures: 0,
@@ -134,13 +118,6 @@ impl PairingWindow {
 
     pub fn is_open(&self) -> bool {
         !self.closed && self.failures < PAIRING_MAX_FAILURES && self.created_at.elapsed() < self.ttl
-    }
-
-    pub fn remaining_secs(&self) -> u64 {
-        if !self.is_open() {
-            return 0;
-        }
-        self.ttl.saturating_sub(self.created_at.elapsed()).as_secs()
     }
 
     /// Constant-time verification of the 128-bit one-time pairing token.
@@ -165,39 +142,20 @@ impl PairingWindow {
     }
 }
 
-/// Derive a 6-digit SAS verification code from 32 bytes of TLS 1.3 exported keying material (§5.1).
-pub fn derive_sas_code(tls_exporter_32: &[u8; 32]) -> String {
-    let hash = blake3::keyed_hash(tls_exporter_32, b"nearlane-sas-6digit-v1");
-    let raw = u32::from_be_bytes([
-        hash.as_bytes()[0],
-        hash.as_bytes()[1],
-        hash.as_bytes()[2],
-        hash.as_bytes()[3],
-    ]);
+/// What a device sends before it knows the other's number, so that it cannot pick its own to fit.
+pub fn sas_commitment(number: &[u8; 32]) -> [u8; 32] {
+    blake3::derive_key("nearlane 2026 verification code commitment v1", number)
+}
+
+/// The six digits that people compare. They depend on the encrypted connection, so they differ if
+/// somebody sits in between, and on a number from each side. The one who connected committed to
+/// its number before seeing the other: with only a million codes, somebody in between could
+/// otherwise try keys until both sides show the same one.
+pub fn derive_sas_code(tls_exporter_32: &[u8; 32], from_initiator: &[u8; 32], from_responder: &[u8; 32]) -> String {
+    let numbers = [b"nearlane-sas-6digit-v2".as_slice(), from_initiator, from_responder].concat();
+    let hash = blake3::keyed_hash(tls_exporter_32, &numbers);
+    let raw = u32::from_be_bytes([hash.as_bytes()[0], hash.as_bytes()[1], hash.as_bytes()[2], hash.as_bytes()[3]]);
     format!("{:06}", raw % 1_000_000)
-}
-
-/// Compute multi-path secondary connection binding proof (§5.3):
-/// `HMAC-BLAKE3(primary_tls_exporter, secondary_tls_exporter)`.
-pub fn compute_path_binding_proof(
-    primary_exporter: &[u8; 32],
-    secondary_exporter: &[u8; 32],
-) -> [u8; 32] {
-    *blake3::keyed_hash(primary_exporter, secondary_exporter).as_bytes()
-}
-
-/// Verify multi-path secondary binding proof in constant time.
-pub fn verify_path_binding_proof(
-    primary_exporter: &[u8; 32],
-    secondary_exporter: &[u8; 32],
-    proof: &[u8; 32],
-) -> bool {
-    let expected = compute_path_binding_proof(primary_exporter, secondary_exporter);
-    let mut diff = 0u8;
-    for (a, b) in expected.iter().zip(proof.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
 }
 
 #[cfg(test)]
@@ -226,14 +184,15 @@ mod tests {
     }
 
     #[test]
-    fn sas_and_binding_proof_are_deterministic() {
-        let a = [11u8; 32];
-        let b = [22u8; 32];
-        let sas = derive_sas_code(&a);
-        assert_eq!(sas.len(), 6);
-        assert!(sas.chars().all(|c| c.is_ascii_digit()));
-        let proof = compute_path_binding_proof(&a, &b);
-        assert!(verify_path_binding_proof(&a, &b, &proof));
-        assert!(!verify_path_binding_proof(&a, &[23u8; 32], &proof));
+    fn verification_codes_have_six_digits_and_depend_on_everything() {
+        let mut codes = std::collections::HashSet::new();
+        for seed in 1..=100 {
+            for (secret, ours, theirs) in [(seed, 0, 0), (0, seed, 0), (0, 0, seed)] {
+                let code = derive_sas_code(&[secret; 32], &[ours; 32], &[theirs; 32]);
+                assert!(code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()), "{code}");
+                codes.insert(code);
+            }
+        }
+        assert!(codes.len() > 295, "{}", codes.len());
     }
 }

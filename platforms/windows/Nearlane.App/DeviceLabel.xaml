@@ -1,0 +1,22 @@
+<UserControl
+    x:Class="Nearlane.App.DeviceLabel"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:Nearlane.App">
+
+    <!-- As high with progress as with the word below the name, so that nothing jumps. -->
+    <StackPanel VerticalAlignment="Center">
+        <TextBlock Style="{StaticResource Name}" Text="{x:Bind Row.Name, Mode=OneWay}" />
+        <ProgressBar
+            Margin="0,6"
+            HorizontalAlignment="Stretch"
+            IsIndeterminate="{x:Bind Row.IsUncertain, Mode=OneWay}"
+            Maximum="1"
+            Visibility="{x:Bind Row.IsBusy, Mode=OneWay}"
+            Value="{x:Bind Row.Progress, Mode=OneWay}" />
+        <TextBlock
+            Style="{StaticResource State}"
+            Text="{x:Bind local:Words.DeviceOffline}"
+            Visibility="{x:Bind Row.IsIdleOffline, Mode=OneWay}" />
+    </StackPanel>
+</UserControl>

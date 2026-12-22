@@ -1,18 +1,13 @@
-//! Nearlane Identity, ECDSA P-256 Keystore, TLS 1.3 SPKI Pinning, Pairing & Fleet Roster.
+//! Who a device is, and which devices belong together.
 //!
-//! Conforms to `docs/architecture-v1.1.md` §5.1 (D1, D5, D6):
-//! - ECDSA P-256 long-term device identity key (hardware-backed where available, with explicit fallback)
-//! - `DeviceId` = BLAKE3(SPKI)[..16] (display/index only); trust ALWAYS verifies full 32-byte `SpkiHash`
-//! - Self-signed X.509 certificates; verifiers pin SPKI and ignore certificate validity windows
-//! - TLS 1.3 mTLS via `aws-lc-rs`, 0-RTT strictly disabled
-//! - Pairing via QR SPKI pinning + 128-bit one-time token, or 6-digit TLS exporter SAS
-//! - Signed Fleet roster with revocation tombstones and rotating 32-byte Fleet presence key
-//! - Independent 24-hour ephemeral in-memory P-256 Guest identity
+//! A device is its P-256 key. Trust always compares the full 32-byte hash of that key; the shorter
+//! [`DeviceId`] is only for display. Certificates merely carry the key, so their names and dates
+//! are ignored.
 
-pub mod fleet;
-pub mod keys;
-pub mod pairing;
-pub mod tls;
+mod fleet;
+mod keys;
+mod pairing;
+mod tls;
 
 pub use fleet::*;
 pub use keys::*;

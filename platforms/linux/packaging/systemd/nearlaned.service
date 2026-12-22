@@ -1,0 +1,15 @@
+[Unit]
+Description=Nearlane, sends and receives files between nearby devices
+# Gives up if it keeps ending right after the start.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/bin/nearlaned
+Restart=on-failure
+RestartSec=5
+# No restrictions of the file system: files are sent from and saved to wherever the user wants.
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

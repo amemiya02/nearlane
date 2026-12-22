@@ -6,10 +6,10 @@ license.workspace = true
 
 [dependencies]
 blake3.workspace = true
-filetime.workspace = true
 hex.workspace = true
 libc.workspace = true
 nearlane-proto.workspace = true
+parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

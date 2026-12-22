@@ -1,532 +1,279 @@
-//! Multi-Path `Link`: primary + secondary connections, `PathAttach` HMAC binding,
-//! and primary control-stream failover (`ControlResume`) (§5.3).
+//! A connection to one peer and its ordered control channel.
 
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Instant;
+use std::net::SocketAddr;
+use std::time::Duration;
 
-use nearlane_identity::{
-    SpkiHash, compute_path_binding_proof, verify_path_binding_proof,
-};
+use nearlane_identity::{EXPORTER_LABEL_SAS, SpkiHash, derive_sas_code, extract_spki_from_cert, sas_commitment};
 use nearlane_proto::{
-    ControlResume, Hello, MAX_CONTROL_FRAME_BYTES, PathAttach, PathDown, WireFrame,
-    read_envelope_async, write_envelope_async,
+    ErrorFrame, Hello, MAX_CONTROL_FRAME_BYTES, MIN_SUPPORTED_PROTO_MAJOR, PROTO_MAJOR, PROTO_MINOR, SessionOffer,
+    WireFrame, caps, error_code, read_envelope,
 };
-use parking_lot::RwLock;
-use tokio::sync::Mutex;
+use rustls_pki_types::CertificateDer;
+use tokio::sync::{Mutex, mpsc};
+use tokio::task::JoinHandle;
 
-use crate::TransportError;
-use crate::endpoint::{export_path_binding_key, peer_spki_from_connection};
+use crate::{Result, TransportError, unexpected};
 
-/// Maximum total QUIC connections per Link (§5.3).
-pub const MAX_PATHS_PER_LINK: usize = 8;
-/// Consecutive probe timeouts before declaring a path down (§5.6).
-pub const PATH_PROBE_TIMEOUT_LIMIT: u32 = 3;
+const HELLO_TIMEOUT: Duration = Duration::from_secs(8);
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Per-path health & EMA throughput tracking.
-#[derive(Debug, Clone)]
-pub struct PathMetrics {
-    pub path_id: u32,
-    pub label: String,
-    pub connected_at: Instant,
-    pub ema_bytes_per_sec: f64,
-    pub consecutive_probe_timeouts: u32,
-    pub alive: bool,
+/// Frames are read and written by their own tasks. Dropping a pending [`recv`](Self::recv) or
+/// abandoning a transfer halfway therefore never leaves half a frame on the wire.
+pub struct PeerLink {
+    connection: quinn::Connection,
+    peer: SpkiHash,
+    peer_name: String,
+    initiator: bool,
+    /// Our number for the verification code, and what the peer sent for it. See [`Hello::sas`].
+    our_number: [u8; 32],
+    their_sas: [u8; 32],
+    outgoing: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    incoming: Mutex<mpsc::Receiver<Result<WireFrame>>>,
+    writer: Option<JoinHandle<()>>,
 }
 
-impl PathMetrics {
-    pub fn new(path_id: u32, label: String) -> Self {
-        Self {
-            path_id,
-            label,
-            connected_at: Instant::now(),
-            // Initial optimistic baseline 10 MiB/s so new paths receive immediate work
-            ema_bytes_per_sec: 10.0 * 1024.0 * 1024.0,
-            consecutive_probe_timeouts: 0,
-            alive: true,
-        }
-    }
-
-    /// Update EMA throughput with a newly completed chunk/arena transfer observation.
-    pub fn record_transfer(&mut self, bytes: u64, elapsed_secs: f64) {
-        let clamped_secs = elapsed_secs.max(0.0001);
-        let sample = (bytes as f64) / clamped_secs;
-        const ALPHA: f64 = 0.3;
-        self.ema_bytes_per_sec = ALPHA * sample + (1.0 - ALPHA) * self.ema_bytes_per_sec;
-        self.consecutive_probe_timeouts = 0;
-    }
-
-    pub fn record_probe_timeout(&mut self) -> bool {
-        self.consecutive_probe_timeouts += 1;
-        if self.consecutive_probe_timeouts >= PATH_PROBE_TIMEOUT_LIMIT {
-            self.alive = false;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-/// One QUIC connection belonging to a multi-path `Link`.
-pub struct PathHandle {
-    pub path_id: u32,
-    pub connection: quinn::Connection,
-    pub control_send: Mutex<quinn::SendStream>,
-    pub control_recv: Mutex<quinn::RecvStream>,
-    pub tls_exporter: [u8; 32],
-    pub metrics: RwLock<PathMetrics>,
-}
-
-impl PathHandle {
-    pub async fn send_control(&self, frame: &WireFrame) -> Result<(), TransportError> {
-        let mut send = self.control_send.lock().await;
-        let bytes = frame.encode()?;
-        send.write_all(&bytes).await?;
-        Ok(())
-    }
-
-    pub async fn recv_control(&self) -> Result<Option<WireFrame>, TransportError> {
-        let mut recv = self.control_recv.lock().await;
-        loop {
-            let Some(raw) = read_envelope_async(&mut *recv, MAX_CONTROL_FRAME_BYTES).await? else {
-                return Ok(None);
-            };
-            let decoded = WireFrame::decode(raw)?;
-            if matches!(decoded, WireFrame::UnknownNonCritical { .. }) {
-                continue;
+impl PeerLink {
+    /// Greet the peer on a connection we opened.
+    pub async fn initiate(connection: quinn::Connection, local_name: &str) -> Result<Self> {
+        let number = rand::random();
+        let greet = async {
+            let (mut send, mut recv) = connection.open_bi().await?;
+            let link_id = rand::random();
+            send.write_all(&hello(link_id, local_name, sas_commitment(&number)).encode()?).await?;
+            match read_frame(&mut recv).await? {
+                Some(WireFrame::Hello(h)) if h.link_id == link_id => Ok((send, recv, h)),
+                Some(WireFrame::Hello(_)) => Err(TransportError::Protocol("greeting mismatch".into())),
+                Some(other) => Err(unexpected(other)),
+                None => Err(TransportError::ConnectionLost("closed during greeting".into())),
             }
-            return Ok(Some(decoded));
-        }
+        };
+        let (send, recv, hello) = within_hello_timeout(greet).await?;
+        check_version(&hello)?;
+        Self::start(connection, send, recv, hello, true, number)
     }
-}
 
-/// A multi-path logical Link between two Nearlane devices (§5.3).
-pub struct MultiPathLink {
-    pub link_id: [u8; 16],
-    pub peer_spki_hash: SpkiHash,
-    pub peer_device_name: String,
-    pub negotiated_caps: u64,
-    primary_path_id: RwLock<u32>,
-    paths: RwLock<HashMap<u32, Arc<PathHandle>>>,
-    next_path_id: RwLock<u32>,
-    last_acked_ctrl_seq: RwLock<u64>,
-}
+    /// Answer the peer's greeting on a connection it opened.
+    pub async fn accept(connection: quinn::Connection, local_name: &str) -> Result<Self> {
+        let number = rand::random();
+        let greet = async {
+            let (mut send, mut recv) = connection.accept_bi().await?;
+            match read_frame(&mut recv).await? {
+                Some(WireFrame::Hello(h)) => {
+                    if let Err(err) = check_version(&h) {
+                        let detail = err.to_string();
+                        let code = error_code::UNSUPPORTED_VERSION;
+                        let frame = WireFrame::Error(ErrorFrame { code, transfer_id: None, detail });
+                        send.write_all(&frame.encode()?).await?;
+                        let _ = send.finish();
+                        let _ = send.stopped().await;
+                        return Err(err);
+                    }
+                    send.write_all(&self::hello(h.link_id, local_name, number).encode()?).await?;
+                    Ok((send, recv, h))
+                }
+                Some(other) => Err(unexpected(other)),
+                None => Err(TransportError::ConnectionLost("closed during greeting".into())),
+            }
+        };
+        let (send, recv, hello) = within_hello_timeout(greet).await?;
+        Self::start(connection, send, recv, hello, false, number)
+    }
 
-impl MultiPathLink {
-    /// Construct a `MultiPathLink` from an already-accepted primary `PathHandle`.
-    pub fn from_accepted_primary(
-        link_id: [u8; 16],
-        peer_spki_hash: SpkiHash,
-        peer_device_name: String,
-        negotiated_caps: u64,
-        primary: Arc<PathHandle>,
-    ) -> Arc<Self> {
-        let pid = primary.path_id;
-        let mut paths = HashMap::new();
-        paths.insert(pid, primary);
-        Arc::new(Self {
-            link_id,
-            peer_spki_hash,
-            peer_device_name,
-            negotiated_caps,
-            primary_path_id: RwLock::new(pid),
-            paths: RwLock::new(paths),
-            next_path_id: RwLock::new(pid + 1),
-            last_acked_ctrl_seq: RwLock::new(0),
+    fn start(
+        connection: quinn::Connection,
+        mut send: quinn::SendStream,
+        mut recv: quinn::RecvStream,
+        hello: Hello,
+        initiator: bool,
+        our_number: [u8; 32],
+    ) -> Result<Self> {
+        let peer = peer_key(&connection)?.1;
+        let (outgoing, mut to_write) = mpsc::unbounded_channel::<Vec<u8>>();
+        let writer = tokio::spawn(async move {
+            while let Some(frame) = to_write.recv().await {
+                if send.write_all(&frame).await.is_err() {
+                    return;
+                }
+            }
+            if send.finish().is_ok() {
+                let _ = send.stopped().await;
+            }
+        });
+        let (read, incoming) = mpsc::channel(64);
+        tokio::spawn(async move {
+            loop {
+                let frame = match read_frame(&mut recv).await {
+                    Ok(Some(WireFrame::UnknownNonCritical { .. })) => continue,
+                    Ok(Some(frame)) => Ok(frame),
+                    Ok(None) => return,
+                    Err(err) => Err(err),
+                };
+                let failed = frame.is_err();
+                if read.send(frame).await.is_err() || failed {
+                    return;
+                }
+            }
+        });
+        Ok(Self {
+            connection,
+            peer,
+            peer_name: hello.device_name,
+            initiator,
+            our_number,
+            their_sas: hello.sas,
+            outgoing: Some(outgoing),
+            incoming: Mutex::new(incoming),
+            writer: Some(writer),
         })
     }
 
-    /// Establish a Link as initiator on a primary QUIC connection (performs `Hello` handshake).
-    pub async fn initiate_primary(
-        conn: quinn::Connection,
-        local_device_name: String,
-        local_caps: u64,
-        label: String,
-    ) -> Result<Arc<Self>, TransportError> {
-        let (_spki_der, peer_spki_hash) = peer_spki_from_connection(&conn)?;
-        let exporter = export_path_binding_key(&conn)?;
-
-        let mut link_id = [0u8; 16];
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut link_id);
-
-        let (mut send, mut recv) = conn.open_bi().await?;
-        let hello = Hello {
-            proto_major: nearlane_proto::PROTO_MAJOR,
-            proto_minor: nearlane_proto::PROTO_MINOR,
-            caps: local_caps,
-            link_id,
-            device_name: local_device_name,
-        };
-        write_envelope_async(&mut send, nearlane_proto::frame_type::HELLO, &hello, MAX_CONTROL_FRAME_BYTES)
-            .await?;
-
-        let raw = read_envelope_async(&mut recv, MAX_CONTROL_FRAME_BYTES)
-            .await?
-            .ok_or(nearlane_proto::ProtoError::UnexpectedEof)?;
-        let peer_hello = match WireFrame::decode(raw)? {
-            WireFrame::Hello(h) => h,
-            WireFrame::Error(e) => {
-                return Err(TransportError::RemoteError {
-                    code: e.code,
-                    detail: e.detail,
-                });
-            }
-            other => {
-                return Err(TransportError::PathBindingFailed(format!(
-                    "expected Hello, got {:?}",
-                    other.frame_type_id()
-                )));
-            }
-        };
-
-        if peer_hello.link_id != link_id {
-            return Err(TransportError::PathBindingFailed("peer failed to echo link_id".into()));
-        }
-
-        let path0 = Arc::new(PathHandle {
-            path_id: 0,
-            connection: conn,
-            control_send: Mutex::new(send),
-            control_recv: Mutex::new(recv),
-            tls_exporter: exporter,
-            metrics: RwLock::new(PathMetrics::new(0, label)),
-        });
-
-        let mut paths = HashMap::new();
-        paths.insert(0, path0);
-
-        Ok(Arc::new(Self {
-            link_id,
-            peer_spki_hash,
-            peer_device_name: peer_hello.device_name,
-            negotiated_caps: local_caps & peer_hello.caps,
-            primary_path_id: RwLock::new(0),
-            paths: RwLock::new(paths),
-            next_path_id: RwLock::new(1),
-            last_acked_ctrl_seq: RwLock::new(0),
-        }))
+    pub fn peer(&self) -> SpkiHash {
+        self.peer
     }
 
-    /// Accept the primary connection on the responder side (handles `Hello` handshake).
-    pub async fn accept_primary(
-        conn: quinn::Connection,
-        local_device_name: String,
-        local_caps: u64,
-        label: String,
-    ) -> Result<(Arc<Self>, Option<PathAttach>), TransportError> {
-        let (_spki_der, peer_spki_hash) = peer_spki_from_connection(&conn)?;
-        let exporter = export_path_binding_key(&conn)?;
-        let (mut send, mut recv) = conn.accept_bi().await?;
+    pub fn peer_name(&self) -> &str {
+        &self.peer_name
+    }
 
-        let raw = read_envelope_async(&mut recv, MAX_CONTROL_FRAME_BYTES)
-            .await?
-            .ok_or(nearlane_proto::ProtoError::UnexpectedEof)?;
+    pub fn remote_address(&self) -> SocketAddr {
+        self.connection.remote_address()
+    }
 
-        match WireFrame::decode(raw)? {
-            WireFrame::Hello(peer_hello) => {
-                if peer_hello.proto_major < nearlane_proto::MIN_SUPPORTED_PROTO_MAJOR
-                    || peer_hello.proto_major > nearlane_proto::PROTO_MAJOR
-                {
-                    let err = nearlane_proto::ErrorFrame {
-                        code: nearlane_proto::error_code::UNSUPPORTED_VERSION,
-                        transfer_id: None,
-                        detail: format!(
-                            "unsupported proto major {}; supported {}",
-                            peer_hello.proto_major,
-                            nearlane_proto::PROTO_MAJOR
-                        ),
-                    };
-                    let _ = write_envelope_async(
-                        &mut send,
-                        nearlane_proto::frame_type::ERROR,
-                        &err,
-                        MAX_CONTROL_FRAME_BYTES,
-                    )
-                    .await;
-                    return Err(TransportError::RemoteError {
-                        code: err.code,
-                        detail: err.detail,
-                    });
-                }
+    /// Whether the peer runs version 0.1.4 or older.
+    pub fn peer_is_old(&self) -> bool {
+        self.their_sas == [0; 32]
+    }
 
-                let reply = Hello {
-                    proto_major: nearlane_proto::PROTO_MAJOR,
-                    proto_minor: nearlane_proto::PROTO_MINOR,
-                    caps: local_caps,
-                    link_id: peer_hello.link_id,
-                    device_name: local_device_name,
-                };
-                write_envelope_async(
-                    &mut send,
-                    nearlane_proto::frame_type::HELLO,
-                    &reply,
-                    MAX_CONTROL_FRAME_BYTES,
-                )
-                .await?;
+    /// Six digits both people can compare to rule out a machine in the middle. Whoever accepted
+    /// the connection needs the offer for it. There is none with a peer up to version 0.1.4, whose
+    /// codes somebody in between could make match.
+    pub fn sas_code(&self, offer: Option<&SessionOffer>) -> Result<Option<String>> {
+        if self.peer_is_old() {
+            return Ok(None);
+        }
+        if self.initiator {
+            return sas_code(&self.connection, &self.our_number, &self.their_sas).map(Some);
+        }
+        let revealed = offer.map(|offer| offer.sas_reveal).unwrap_or_default();
+        if sas_commitment(&revealed) != self.their_sas {
+            return Err(TransportError::Protocol("the verification code was tampered with".into()));
+        }
+        sas_code(&self.connection, &revealed, &self.our_number).map(Some)
+    }
 
-                let path0 = Arc::new(PathHandle {
-                    path_id: 0,
-                    connection: conn,
-                    control_send: Mutex::new(send),
-                    control_recv: Mutex::new(recv),
-                    tls_exporter: exporter,
-                    metrics: RwLock::new(PathMetrics::new(0, label)),
-                });
-                let mut paths = HashMap::new();
-                paths.insert(0, path0);
+    /// Offer a transfer, which completes what the peer needs for the verification code.
+    pub fn send_offer(&self, offer: SessionOffer) -> Result<()> {
+        self.send(&WireFrame::SessionOffer(SessionOffer { sas_reveal: self.our_number, ..offer }))
+    }
 
-                let link = Arc::new(Self {
-                    link_id: peer_hello.link_id,
-                    peer_spki_hash,
-                    peer_device_name: peer_hello.device_name,
-                    negotiated_caps: local_caps & peer_hello.caps,
-                    primary_path_id: RwLock::new(0),
-                    paths: RwLock::new(paths),
-                    next_path_id: RwLock::new(1),
-                    last_acked_ctrl_seq: RwLock::new(0),
-                });
-                Ok((link, None))
-            }
-            WireFrame::PathAttach(attach) => {
-                // Caller should attach this connection to an existing link via `accept_secondary_path`
-                // Return placeholder error? Better: let dedicated helper `classify_incoming_connection` handle it.
-                let _ = (send, recv, exporter);
-                Err(TransportError::PathBindingFailed(format!(
-                    "received PathAttach for link {} on accept_primary",
-                    hex::encode(attach.link_id)
-                )))
-            }
-            other => Err(TransportError::PathBindingFailed(format!(
-                "unexpected initial frame 0x{:x}",
-                other.frame_type_id()
-            ))),
+    /// Queue a control frame. Frames arrive in the order they were queued.
+    pub fn send(&self, frame: &WireFrame) -> Result<()> {
+        self.control_sender().send(frame)
+    }
+
+    /// The next control frame. Safe to use in `select!`.
+    pub async fn recv(&self) -> Result<WireFrame> {
+        match self.incoming.lock().await.recv().await {
+            Some(result) => result,
+            None => Err(TransportError::ConnectionLost("closed by the other device".into())),
         }
     }
 
-    /// Initiator attaches a secondary QUIC connection to this Link with HMAC binding proof (§5.3).
-    pub async fn attach_secondary(
-        &self,
-        conn: quinn::Connection,
-        label: String,
-    ) -> Result<u32, TransportError> {
-        if self.paths.read().len() >= MAX_PATHS_PER_LINK {
-            return Err(TransportError::PathBindingFailed(
-                "maximum paths per link reached".into(),
-            ));
-        }
-        let (_spki_der, peer_hash) = peer_spki_from_connection(&conn)?;
-        if peer_hash != self.peer_spki_hash {
-            return Err(TransportError::PathBindingFailed(
-                "secondary connection peer SPKI differs from primary".into(),
-            ));
-        }
-
-        let primary = self.primary_path()?;
-        let secondary_exporter = export_path_binding_key(&conn)?;
-        let binding_proof = compute_path_binding_proof(&primary.tls_exporter, &secondary_exporter);
-
-        let path_id = {
-            let mut next = self.next_path_id.write();
-            let id = *next;
-            *next += 1;
-            id
-        };
-
-        let (mut send, recv) = conn.open_bi().await?;
-        let attach = PathAttach {
-            link_id: self.link_id,
-            path_id,
-            binding_proof,
-        };
-        write_envelope_async(
-            &mut send,
-            nearlane_proto::frame_type::PATH_ATTACH,
-            &attach,
-            MAX_CONTROL_FRAME_BYTES,
-        )
-        .await?;
-
-        let handle = Arc::new(PathHandle {
-            path_id,
-            connection: conn,
-            control_send: Mutex::new(send),
-            control_recv: Mutex::new(recv),
-            tls_exporter: secondary_exporter,
-            metrics: RwLock::new(PathMetrics::new(path_id, label)),
-        });
-        self.paths.write().insert(path_id, handle);
-        Ok(path_id)
+    pub(crate) fn control_sender(&self) -> ControlSender {
+        ControlSender(self.outgoing.clone().expect("only taken by close()"))
     }
 
-    /// Responder verifies and attaches an incoming secondary connection after reading `PathAttach` (§5.3).
-    pub fn verify_and_accept_secondary(
-        &self,
-        conn: quinn::Connection,
-        send: quinn::SendStream,
-        recv: quinn::RecvStream,
-        attach: &PathAttach,
-        label: String,
-    ) -> Result<u32, TransportError> {
-        if attach.link_id != self.link_id {
-            return Err(TransportError::PathBindingFailed("link_id mismatch".into()));
-        }
-        if self.paths.read().len() >= MAX_PATHS_PER_LINK {
-            return Err(TransportError::PathBindingFailed("max paths exceeded".into()));
-        }
-        // Check #1: peer SPKI MUST match primary (§5.3)
-        let (_spki_der, peer_hash) = peer_spki_from_connection(&conn)?;
-        if peer_hash != self.peer_spki_hash {
-            return Err(TransportError::PathBindingFailed(
-                "secondary peer SPKI mismatch".into(),
-            ));
-        }
-        // Check #2: HMAC binding proof MUST verify against primary TLS exporter (§5.3)
-        let primary = self.primary_path()?;
-        let secondary_exporter = export_path_binding_key(&conn)?;
-        if !verify_path_binding_proof(
-            &primary.tls_exporter,
-            &secondary_exporter,
-            &attach.binding_proof,
-        ) {
-            return Err(TransportError::PathBindingFailed(
-                "invalid PathAttach HMAC binding proof".into(),
-            ));
-        }
-
-        let handle = Arc::new(PathHandle {
-            path_id: attach.path_id,
-            connection: conn,
-            control_send: Mutex::new(send),
-            control_recv: Mutex::new(recv),
-            tls_exporter: secondary_exporter,
-            metrics: RwLock::new(PathMetrics::new(attach.path_id, label)),
-        });
-        self.paths.write().insert(attach.path_id, handle);
-        Ok(attach.path_id)
+    pub(crate) fn connection(&self) -> &quinn::Connection {
+        &self.connection
     }
 
-    pub fn primary_path(&self) -> Result<Arc<PathHandle>, TransportError> {
-        let pid = *self.primary_path_id.read();
-        self.paths
-            .read()
-            .get(&pid)
-            .cloned()
-            .ok_or(TransportError::NoLivePaths)
+    pub fn is_closed(&self) -> bool {
+        self.connection.close_reason().is_some()
     }
 
-    pub fn get_path(&self, path_id: u32) -> Option<Arc<PathHandle>> {
-        self.paths.read().get(&path_id).cloned()
+    /// Resolves once the connection has ended, for whatever reason.
+    pub async fn closed(&self) {
+        self.connection.closed().await;
     }
 
-    pub fn live_paths(&self) -> Vec<Arc<PathHandle>> {
-        self.paths
-            .read()
-            .values()
-            .filter(|p| p.metrics.read().alive)
-            .cloned()
-            .collect()
-    }
-
-    /// Mark a path down and, if it was the primary path, fail over the control stream to the
-    /// longest-lived surviving secondary path and send `ControlResume` (§5.3, §5.6).
-    pub async fn mark_path_down(&self, failed_path_id: u32) -> Result<Option<u32>, TransportError> {
-        if let Some(p) = self.paths.read().get(&failed_path_id) {
-            p.metrics.write().alive = false;
-        }
-
-        let was_primary = *self.primary_path_id.read() == failed_path_id;
-        if was_primary {
-            // Select longest-lived surviving secondary path (earliest `connected_at`) (§5.3)
-            let candidate = {
-                let paths = self.paths.read();
-                paths
-                    .values()
-                    .filter(|p| p.path_id != failed_path_id && p.metrics.read().alive)
-                    .min_by_key(|p| p.metrics.read().connected_at)
-                    .cloned()
-            };
-            let Some(new_primary) = candidate else {
-                return Err(TransportError::NoLivePaths);
-            };
-            let new_pid = new_primary.path_id;
-            *self.primary_path_id.write() = new_pid;
-
-            let seq = *self.last_acked_ctrl_seq.read();
-            let resume = WireFrame::ControlResume(ControlResume {
-                link_id: self.link_id,
-                last_acked_ctrl_seq: seq,
-            });
-            new_primary.send_control(&resume).await?;
-            let down = WireFrame::PathDown(PathDown {
-                link_id: self.link_id,
-                path_id: failed_path_id,
-            });
-            let _ = new_primary.send_control(&down).await;
-            return Ok(Some(new_pid));
-        } else if let Ok(primary) = self.primary_path() {
-            let down = WireFrame::PathDown(PathDown {
-                link_id: self.link_id,
-                path_id: failed_path_id,
-            });
-            let _ = primary.send_control(&down).await;
-        }
-
-        Ok(None)
-    }
-
-    pub fn close_all(&self, reason: &[u8]) {
-        for p in self.paths.read().values() {
-            p.connection.close(0u32.into(), reason);
+    /// Deliver every queued frame, then close. Dropping the link instead closes at once.
+    pub async fn close(mut self) {
+        self.outgoing = None;
+        if let Some(writer) = self.writer.take() {
+            let _ = tokio::time::timeout(FLUSH_TIMEOUT, writer).await;
         }
     }
 }
 
-/// Incoming QUIC connection classification on responder side (either a new Primary Link or a Secondary `PathAttach`).
-pub enum IncomingConnectionKind {
-    Primary {
-        conn: quinn::Connection,
-        send: quinn::SendStream,
-        recv: quinn::RecvStream,
-        hello: Hello,
-        peer_spki_hash: SpkiHash,
-        tls_exporter: [u8; 32],
-    },
-    Secondary {
-        conn: quinn::Connection,
-        send: quinn::SendStream,
-        recv: quinn::RecvStream,
-        attach: PathAttach,
-    },
+impl Drop for PeerLink {
+    fn drop(&mut self) {
+        self.connection.close(0u32.into(), b"done");
+    }
 }
 
-/// Inspect the first frame of a newly accepted QUIC connection to route Primary vs Secondary `PathAttach`.
-pub async fn classify_incoming_connection(
-    conn: quinn::Connection,
-) -> Result<IncomingConnectionKind, TransportError> {
-    let (_spki_der, peer_spki_hash) = peer_spki_from_connection(&conn)?;
-    let tls_exporter = export_path_binding_key(&conn)?;
-    let (send, mut recv) = conn.accept_bi().await?;
-    let raw = read_envelope_async(&mut recv, MAX_CONTROL_FRAME_BYTES)
-        .await?
-        .ok_or(nearlane_proto::ProtoError::UnexpectedEof)?;
-    match WireFrame::decode(raw)? {
-        WireFrame::Hello(hello) => Ok(IncomingConnectionKind::Primary {
-            conn,
-            send,
-            recv,
-            hello,
-            peer_spki_hash,
-            tls_exporter,
-        }),
-        WireFrame::PathAttach(attach) => Ok(IncomingConnectionKind::Secondary {
-            conn,
-            send,
-            recv,
-            attach,
-        }),
-        other => Err(TransportError::PathBindingFailed(format!(
-            "unexpected initial control frame 0x{:x}",
-            other.frame_type_id()
-        ))),
+#[derive(Clone)]
+pub(crate) struct ControlSender(mpsc::UnboundedSender<Vec<u8>>);
+
+impl ControlSender {
+    pub(crate) fn send(&self, frame: &WireFrame) -> Result<()> {
+        self.0.send(frame.encode()?).map_err(|_| TransportError::ConnectionLost("control channel closed".into()))
     }
+}
+
+fn hello(link_id: [u8; 16], device_name: &str, sas: [u8; 32]) -> WireFrame {
+    WireFrame::Hello(Hello {
+        proto_major: PROTO_MAJOR,
+        proto_minor: PROTO_MINOR,
+        caps: caps::SUPPORTED,
+        link_id,
+        device_name: device_name.into(),
+        sas,
+    })
+}
+
+fn check_version(hello: &Hello) -> Result<()> {
+    if (MIN_SUPPORTED_PROTO_MAJOR..=PROTO_MAJOR).contains(&hello.proto_major) {
+        return Ok(());
+    }
+    Err(TransportError::Remote {
+        code: error_code::UNSUPPORTED_VERSION,
+        detail: format!("protocol {} is not supported; this device speaks {PROTO_MAJOR}", hello.proto_major),
+    })
+}
+
+async fn within_hello_timeout<T>(greet: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(HELLO_TIMEOUT, greet)
+        .await
+        .unwrap_or_else(|_| Err(TransportError::Unreachable("no greeting".into())))
+}
+
+async fn read_frame(recv: &mut quinn::RecvStream) -> Result<Option<WireFrame>> {
+    match read_envelope(recv, MAX_CONTROL_FRAME_BYTES).await? {
+        Some(raw) => Ok(Some(WireFrame::decode(raw)?)),
+        None => Ok(None),
+    }
+}
+
+/// The peer's public key as proven in the TLS handshake.
+pub fn peer_key(connection: &quinn::Connection) -> Result<(Vec<u8>, SpkiHash)> {
+    let certificates =
+        connection.peer_identity().and_then(|identity| identity.downcast::<Vec<CertificateDer<'static>>>().ok());
+    certificates
+        .as_deref()
+        .and_then(|chain| chain.first())
+        .and_then(|leaf| extract_spki_from_cert(leaf).ok())
+        .ok_or_else(|| TransportError::Protocol("peer presented no usable key".into()))
+}
+
+/// See [`derive_sas_code`]. There is no fallback: without key material there is no code to show.
+pub fn sas_code(
+    connection: &quinn::Connection,
+    from_initiator: &[u8; 32],
+    from_responder: &[u8; 32],
+) -> Result<String> {
+    let mut secret = [0; 32];
+    connection
+        .export_keying_material(&mut secret, EXPORTER_LABEL_SAS, b"nearlane")
+        .map_err(|_| TransportError::Protocol("no key material for the verification code".into()))?;
+    Ok(derive_sas_code(&secret, from_initiator, from_responder))
 }

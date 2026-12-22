@@ -1,9 +1,8 @@
-# Flatpak Capability-Restricted Edition Manifest (§4.1, D10)
-# Note: Flatpak sandbox cannot install systemd --user units, Nautilus/Dolphin extensions,
-# or create Wi-Fi hotspots. Uses XDG Background Portal for autostart and Document Portal (degraded commit).
+# Files can only be saved to Downloads/Nearlane and to folders that the user picks. The service runs
+# inside the sandbox and ends with it.
 id: app.nearlane.Nearlane
 runtime: org.gnome.Platform
-runtime-version: '49'
+runtime-version: '51'
 sdk: org.gnome.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
@@ -14,20 +13,26 @@ finish-args:
   - --socket=wayland
   - --socket=fallback-x11
   - --device=dri
-  - --talk-name=org.freedesktop.Avahi
-  - --talk-name=org.freedesktop.portal.Background
-  - --talk-name=org.freedesktop.secrets
   - --filesystem=xdg-download/Nearlane:create
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  # Cargo downloads the dependencies.
+  build-args:
+    - --share=network
 modules:
   - name: nearlane
     buildsystem: simple
     build-commands:
-      - cargo build --release --manifest-path Cargo.toml -p nearlane-daemon
-      - cargo build --release --manifest-path platforms/linux/Cargo.toml
-      - install -Dm755 target/release/nearlaned /app/bin/nearlaned
-      - install -Dm755 target/release/nearlane /app/bin/nearlane
-      - install -Dm755 platforms/linux/target/release/nearlane-linux /app/bin/nearlane-linux
-      - install -Dm644 platforms/linux/packaging/app.nearlane.Nearlane.desktop /app/share/applications/app.nearlane.Nearlane.desktop
+      - cargo build --release --locked -p nearlane-daemon
+      - cargo build --release --locked --manifest-path platforms/linux/Cargo.toml
+      - install -Dm755 -t /app/bin target/release/nearlaned target/release/nearlane
+        platforms/linux/target/release/nearlane-linux
+      - install -Dm644 -t /app/share/applications platforms/linux/packaging/app.nearlane.Nearlane.desktop
+      - install -Dm644 -t /app/share/icons/hicolor/scalable/apps platforms/linux/packaging/app.nearlane.Nearlane.svg
+      - install -Dm644 -t /app/share/icons/hicolor/256x256/apps platforms/linux/packaging/app.nearlane.Nearlane.png
     sources:
       - type: dir
-        path: ../../..
+        path: ../../../..
+        skip:
+          - target
+          - platforms/linux/target

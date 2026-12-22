@@ -1,0 +1,90 @@
+<UserControl
+    x:Class="Nearlane.App.ApprovalCard"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:Nearlane.App"
+    Loaded="{x:Bind Start}"
+    Unloaded="{x:Bind Stop}">
+
+    <Grid AutomationProperties.Name="{x:Bind Row.Title, Mode=OneWay}" BorderBrush="{ThemeResource BrandBrush}" Style="{StaticResource Card}">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <Grid ColumnSpacing="{StaticResource SpaceNear}">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <FontIcon VerticalAlignment="Top" FontSize="20" Glyph="{x:Bind Row.Symbol, Mode=OneWay}" />
+            <TextBlock
+                Grid.Column="1"
+                AutomationProperties.HeadingLevel="Level2"
+                MaxLines="3"
+                Style="{StaticResource BodyStrongTextBlockStyle}"
+                Text="{x:Bind Row.Title, Mode=OneWay}"
+                TextTrimming="CharacterEllipsis" />
+            <TextBlock
+                Grid.Column="2"
+                Style="{StaticResource Quiet}"
+                Text="{x:Bind Row.TimeLeft, Mode=OneWay}"
+                Typography.NumeralAlignment="Tabular" />
+        </Grid>
+
+        <Grid Grid.Row="1" ColumnSpacing="{StaticResource SpaceNear}">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock
+                MaxLines="4"
+                Style="{StaticResource Quiet}"
+                Text="{x:Bind Row.Details, Mode=OneWay}"
+                TextTrimming="CharacterEllipsis" />
+            <TextBlock Grid.Column="1" Style="{StaticResource Quiet}" Text="{x:Bind Row.Size, Mode=OneWay}" />
+        </Grid>
+
+        <StackPanel Grid.Row="2" Spacing="{StaticResource SpaceTight}" Visibility="{x:Bind Row.HasCode, Mode=OneWay}">
+            <TextBlock
+                AutomationProperties.Name="{x:Bind Row.SpokenCode, Mode=OneWay}"
+                Style="{StaticResource Code}"
+                Text="{x:Bind Row.Code, Mode=OneWay}" />
+            <TextBlock Style="{StaticResource Quiet}" Text="{x:Bind local:Words.ApprovalCodeHint}" />
+        </StackPanel>
+
+        <InfoBar
+            Grid.Row="2"
+            IsClosable="False"
+            IsOpen="True"
+            Message="{x:Bind local:Words.ApprovalNoCode}"
+            Severity="Warning"
+            Visibility="{x:Bind local:App.Unless(Row.HasCode), Mode=OneWay}" />
+
+        <InfoBar
+            Grid.Row="3"
+            IsClosable="False"
+            IsOpen="True"
+            Message="{x:Bind local:Words.ApprovalPrograms}"
+            Severity="Warning"
+            Visibility="{x:Bind Row.HasExecutable, Mode=OneWay}" />
+
+        <SplitButton Grid.Row="4" Click="Decline" Content="{x:Bind local:Words.ActionDecline}">
+            <SplitButton.Flyout>
+                <MenuFlyout>
+                    <MenuFlyoutItem Click="{x:Bind Block}" Text="{x:Bind local:Words.ApprovalDeclineBlock}" />
+                </MenuFlyout>
+            </SplitButton.Flyout>
+        </SplitButton>
+        <Button
+            Grid.Row="4"
+            HorizontalAlignment="Right"
+            Click="{x:Bind Accept}"
+            Content="{x:Bind local:Words.ActionAccept}"
+            Style="{StaticResource AccentButtonStyle}" />
+    </Grid>
+</UserControl>

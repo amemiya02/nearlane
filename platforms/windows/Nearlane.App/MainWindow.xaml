@@ -2,134 +2,275 @@
     x:Class="Nearlane.App.MainWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    Title="Nearlane">
-    <Grid AllowDrop="True" DragOver="OnDragOver" Drop="OnDrop">
-        <ScrollViewer Padding="24">
-            <StackPanel Spacing="18" MaxWidth="900" HorizontalAlignment="Stretch">
-                <!-- Local Device Header Card -->
-                <Border
-                    CornerRadius="12"
-                    Padding="16"
-                    BorderThickness="1"
-                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
-                    <StackPanel Spacing="12">
-                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
-                            <StackPanel Spacing="4">
-                                <TextBlock x:Name="HeaderTitle" Style="{ThemeResource TitleTextBlockStyle}" Text="Nearlane" />
-                                <TextBlock x:Name="StatusText" Style="{ThemeResource BodyTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="Starting local nearlaned engine..." />
-                                <TextBlock x:Name="LanAddrText" FontFamily="Consolas" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+    xmlns:local="using:Nearlane.App"
+    Title="{x:Bind local:Words.AppName}">
+    <Window.SystemBackdrop>
+        <MicaBackdrop />
+    </Window.SystemBackdrop>
+
+    <Grid
+        x:Name="Root"
+        AllowDrop="True"
+        DragOver="WelcomeDrop"
+        Drop="AddDropped"
+        KeyboardAcceleratorPlacementMode="Hidden">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+        <Grid.KeyboardAccelerators>
+            <KeyboardAccelerator Key="O" Invoked="AddFilesByKey" Modifiers="Control" />
+            <KeyboardAccelerator Key="O" Invoked="AddFolderByKey" Modifiers="Control,Shift" />
+            <KeyboardAccelerator Key="V" Invoked="PasteByKey" Modifiers="Control" />
+            <KeyboardAccelerator Key="N" Invoked="PairByKey" Modifiers="Control" />
+            <KeyboardAccelerator Key="R" Invoked="ShowReceivedByKey" Modifiers="Control,Shift" />
+            <KeyboardAccelerator Key="K" Invoked="ClearByKey" Modifiers="Control" />
+            <!-- The comma, which has no name of its own. -->
+            <KeyboardAccelerator x:Name="SettingsKey" Invoked="ShowSettingsByKey" Modifiers="Control" />
+            <KeyboardAccelerator Key="Left" Invoked="GoBackByKey" Modifiers="Menu" />
+        </Grid.KeyboardAccelerators>
+        <Grid.Resources>
+            <local:PaneTemplates x:Key="PaneTemplates">
+                <local:PaneTemplates.Text>
+                    <DataTemplate x:DataType="local:PaneText">
+                        <NavigationViewItemHeader Content="{x:Bind Text}" />
+                    </DataTemplate>
+                </local:PaneTemplates.Text>
+                <local:PaneTemplates.Hint>
+                    <DataTemplate x:DataType="local:PaneHint">
+                        <!-- The symbol stays in the narrow pane. The width keeps the text from becoming very high there. -->
+                        <NavigationViewItem IsEnabled="False" SelectsOnInvoked="False">
+                            <NavigationViewItem.Icon>
+                                <FontIcon Glyph="&#xE946;" />
+                            </NavigationViewItem.Icon>
+                            <TextBlock
+                                Width="200"
+                                HorizontalAlignment="Left"
+                                Style="{StaticResource CaptionTextBlockStyle}"
+                                Text="{x:Bind Text}" />
+                        </NavigationViewItem>
+                    </DataTemplate>
+                </local:PaneTemplates.Hint>
+                <local:PaneTemplates.Pair>
+                    <DataTemplate x:DataType="local:PairItem">
+                        <NavigationViewItem Content="{x:Bind local:Words.PairTitle}" SelectsOnInvoked="False" Tag="{x:Bind}">
+                            <NavigationViewItem.Icon>
+                                <FontIcon Glyph="&#xE710;" />
+                            </NavigationViewItem.Icon>
+                        </NavigationViewItem>
+                    </DataTemplate>
+                </local:PaneTemplates.Pair>
+                <local:PaneTemplates.Own>
+                    <DataTemplate x:DataType="local:DeviceRow">
+                        <NavigationViewItem
+                            AllowDrop="True"
+                            AutomationProperties.Name="{x:Bind Spoken, Mode=OneWay}"
+                            DragOver="WelcomeDropOnDevice"
+                            Drop="SendDropped"
+                            Tag="{x:Bind}"
+                            ToolTipService.ToolTip="{x:Bind Name, Mode=OneWay}">
+                            <NavigationViewItem.Icon>
+                                <FontIcon
+                                    Foreground="{ThemeResource BrandBrush}"
+                                    Glyph="{x:Bind Symbol, Mode=OneWay}"
+                                    Opacity="{x:Bind Opacity, Mode=OneWay}" />
+                            </NavigationViewItem.Icon>
+                            <NavigationViewItem.ContextFlyout>
+                                <MenuFlyout>
+                                    <MenuFlyoutItem Click="RemoveDevice" Tag="{x:Bind}" Text="{x:Bind local:Words.DeviceRemove}" />
+                                </MenuFlyout>
+                            </NavigationViewItem.ContextFlyout>
+                            <local:DeviceLabel Row="{x:Bind}" />
+                        </NavigationViewItem>
+                    </DataTemplate>
+                </local:PaneTemplates.Own>
+                <local:PaneTemplates.Nearby>
+                    <DataTemplate x:DataType="local:DeviceRow">
+                        <NavigationViewItem
+                            AllowDrop="True"
+                            AutomationProperties.Name="{x:Bind Spoken, Mode=OneWay}"
+                            DragOver="WelcomeDropOnDevice"
+                            Drop="SendDropped"
+                            Tag="{x:Bind}"
+                            ToolTipService.ToolTip="{x:Bind Name, Mode=OneWay}">
+                            <NavigationViewItem.Icon>
+                                <FontIcon Glyph="{x:Bind Symbol, Mode=OneWay}" Opacity="{x:Bind Opacity, Mode=OneWay}" />
+                            </NavigationViewItem.Icon>
+                            <NavigationViewItem.ContextFlyout>
+                                <MenuFlyout>
+                                    <MenuFlyoutItem Click="PairDevice" Tag="{x:Bind}" Text="{x:Bind local:Words.DevicePair}" />
+                                </MenuFlyout>
+                            </NavigationViewItem.ContextFlyout>
+                            <local:DeviceLabel Row="{x:Bind}" />
+                        </NavigationViewItem>
+                    </DataTemplate>
+                </local:PaneTemplates.Nearby>
+                <local:PaneTemplates.Settings>
+                    <DataTemplate x:DataType="local:SettingsItem">
+                        <NavigationViewItem
+                            AutomationProperties.Name="{x:Bind local:Words.Settings}"
+                            Tag="{x:Bind}"
+                            ToolTipService.ToolTip="{x:Bind local:Words.Settings}">
+                            <NavigationViewItem.Icon>
+                                <FontIcon Glyph="&#xE713;" />
+                            </NavigationViewItem.Icon>
+                            <StackPanel Padding="0,4">
+                                <TextBlock Style="{StaticResource Name}" Text="{x:Bind Model.ThisDevice.Name, Mode=OneWay}" />
+                                <TextBlock
+                                    Style="{StaticResource State}"
+                                    Text="{x:Bind local:MainWindow.VisibilityOf(Model.ThisDevice), Mode=OneWay}" />
                             </StackPanel>
-                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                <Button x:Name="CopyAddrBtn" Content="Copy IP:Port" Click="OnCopyAddrClick" />
-                                <Button x:Name="OpenRecvBtn" Content="Open Downloads / 打开目录" Click="OnOpenRecvClick" />
-                                <Button x:Name="RefreshBtn" Content="Refresh / 刷新" Click="OnRefreshClick" />
+                        </NavigationViewItem>
+                    </DataTemplate>
+                </local:PaneTemplates.Settings>
+            </local:PaneTemplates>
+        </Grid.Resources>
+
+        <TitleBar
+            x:Name="Bar"
+            Title="{x:Bind local:Words.AppName}"
+            BackRequested="GoBack"
+            IsPaneToggleButtonVisible="True"
+            PaneToggleRequested="TogglePane">
+            <TitleBar.IconSource>
+                <PathIconSource
+                    Data="M46 122 H98 A24 24 0 0 0 122 98 V46 A22 22 0 0 1 144 24 H210 A22 22 0 0 1 232 46 V112 A22 22 0 0 1 210 134 H158 A24 24 0 0 0 134 158 V210 A22 22 0 0 1 112 232 H46 A22 22 0 0 1 24 210 V144 A22 22 0 0 1 46 122 Z"
+                    Foreground="{ThemeResource BrandBrush}" />
+            </TitleBar.IconSource>
+        </TitleBar>
+
+        <!-- Compact at medium widths, behind a button when narrow. -->
+        <NavigationView
+            x:Name="Navigation"
+            Grid.Row="1"
+            CompactModeThresholdWidth="480"
+            ExpandedModeThresholdWidth="700"
+            FooterMenuItemsSource="{x:Bind Model.Footer}"
+            IsBackButtonVisible="Collapsed"
+            IsPaneToggleButtonVisible="False"
+            IsSettingsVisible="False"
+            ItemInvoked="Choose"
+            MenuItemTemplateSelector="{StaticResource PaneTemplates}"
+            MenuItemsSource="{x:Bind Model.Pane}"
+            OpenPaneLength="280">
+
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <!-- In sight wherever the user is, or what went wrong would go unnoticed. -->
+                <InfoBar
+                    MaxWidth="{StaticResource PageWidth}"
+                    Margin="{StaticResource PageMargin}"
+                    CloseButtonClick="ForgetFailure"
+                    IsOpen="{x:Bind local:PairingDialog.IsSet(Model.Failure), Mode=OneWay}"
+                    Message="{x:Bind Model.Failure, Mode=OneWay}"
+                    Severity="Error"
+                    Visibility="{x:Bind local:PairingDialog.IsSet(Model.Failure), Mode=OneWay}" />
+                <!-- One list that scrolls as a whole. Only its visible rows exist. -->
+                <ListView
+                    x:Name="Activity"
+                    Grid.Row="1"
+                    ContextRequested="ShowMenu"
+                    ItemsSource="{x:Bind Model.Transfers}"
+                    SelectionMode="None">
+                    <ListView.ItemContainerStyle>
+                        <Style BasedOn="{StaticResource DefaultListViewItemStyle}" TargetType="ListViewItem">
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                            <Setter Property="MaxWidth" Value="{StaticResource PageWidth}" />
+                            <Setter Property="Padding" Value="0" />
+                        </Style>
+                    </ListView.ItemContainerStyle>
+                    <ListView.ItemTemplate>
+                        <DataTemplate x:DataType="local:TransferRow">
+                            <local:TransferView AutomationProperties.Name="{x:Bind Spoken, Mode=OneWay}" Row="{x:Bind}" />
+                        </DataTemplate>
+                    </ListView.ItemTemplate>
+                    <ListView.Header>
+                        <StackPanel MaxWidth="{StaticResource PageWidth}" Padding="{StaticResource PagePadding}" Spacing="{StaticResource SpaceInset}">
+                            <InfoBar
+                                IsClosable="False"
+                                IsOpen="{x:Bind local:MainWindow.IsSet(Model.Problem), Mode=OneWay}"
+                                Message="{x:Bind Model.Problem.Text, Mode=OneWay}"
+                                Severity="{x:Bind local:MainWindow.SeverityOf(Model.Problem), Mode=OneWay}"
+                                Visibility="{x:Bind local:MainWindow.IsSet(Model.Problem), Mode=OneWay}">
+                                <InfoBar.ActionButton>
+                                    <Button
+                                        Click="{x:Bind FixProblem}"
+                                        Content="{x:Bind local:MainWindow.FixOf(Model.Problem), Mode=OneWay}"
+                                        Visibility="{x:Bind local:MainWindow.CanFix(Model.Problem), Mode=OneWay}" />
+                                </InfoBar.ActionButton>
+                            </InfoBar>
+                            <ItemsControl ItemsSource="{x:Bind Model.Approvals}" Visibility="{x:Bind Model.HasApprovals, Mode=OneWay}">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <StackPanel Spacing="{StaticResource SpaceInset}" />
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate x:DataType="local:ApprovalRow">
+                                        <local:ApprovalCard Row="{x:Bind}" />
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                            <local:Composer x:Name="Compose" Visibility="{x:Bind Model.HasRecipient, Mode=OneWay}" />
+
+                            <!-- Before there is any device to send to -->
+                            <StackPanel
+                                MaxWidth="360"
+                                Margin="0,60"
+                                Spacing="{StaticResource SpaceInset}"
+                                Visibility="{x:Bind Model.IsWelcome, Mode=OneWay}">
+                                <FontIcon FontSize="48" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Glyph="&#xE975;" />
+                                <TextBlock
+                                    HorizontalTextAlignment="Center"
+                                    Style="{StaticResource BodyStrongTextBlockStyle}"
+                                    Text="{x:Bind local:Words.DevicesMineNone}" />
+                                <TextBlock
+                                    HorizontalTextAlignment="Center"
+                                    Style="{StaticResource Quiet}"
+                                    Text="{x:Bind local:Words.DevicesNearbyHint}"
+                                    Visibility="{x:Bind Model.CanSearch, Mode=OneWay}" />
+                                <Button
+                                    HorizontalAlignment="Center"
+                                    Click="{x:Bind Pair}"
+                                    Content="{x:Bind local:Words.PairTitle}"
+                                    Style="{StaticResource AccentButtonStyle}" />
                             </StackPanel>
-                        </Grid>
 
-                        <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
-                            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                <TextBlock Text="Visibility / 可见性:" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <ComboBox x:Name="VisibilityCombo" SelectionChanged="OnVisibilityChanged" MinWidth="170">
-                                    <ComboBoxItem Content="Everyone / 所有人可见" Tag="Everyone" />
-                                    <ComboBoxItem Content="Fleet Only / 仅自有设备" Tag="FleetOnly" />
-                                    <ComboBoxItem Content="Stealth / 隐身" Tag="Stealth" />
-                                </ComboBox>
+                            <StackPanel
+                                Margin="0,40"
+                                Spacing="{StaticResource SpaceTight}"
+                                Visibility="{x:Bind Model.HasNoTransfers, Mode=OneWay}">
+                                <TextBlock
+                                    HorizontalTextAlignment="Center"
+                                    Style="{StaticResource BodyStrongTextBlockStyle}"
+                                    Text="{x:Bind local:Words.ActivityNone}" />
+                                <TextBlock
+                                    HorizontalTextAlignment="Center"
+                                    Style="{StaticResource Quiet}"
+                                    Text="{x:Bind local:Words.ActivityNoneHint}" />
                             </StackPanel>
-                            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                <Button x:Name="PairBtn" Content="Pair Device / 配对" Click="OnOpenPairingClick" />
-                                <Button x:Name="DiagBtn" Content="Diagnostics / 诊断包" Click="OnExportDiagClick" />
-                                <Button x:Name="UpdatesBtn" Content="Check Updates / 检查更新" Click="OnCheckUpdatesClick" />
-                                <Button x:Name="RestartDaemonBtn" Content="Restart Engine / 重启引擎" Click="OnRestartDaemonClick" />
-                            </StackPanel>
-                        </Grid>
-                    </StackPanel>
-                </Border>
 
-                <!-- Feedback InfoBar -->
-                <InfoBar x:Name="FeedbackBar" IsOpen="False" Severity="Informational" />
-
-                <!-- Pending Incoming Guest Offers (6-digit SAS approval) -->
-                <StackPanel x:Name="GuestOffersPanel" Spacing="8" Visibility="Collapsed">
-                    <TextBlock Text="Incoming Guest Transfers / 待确认的传入传输" Style="{ThemeResource SubtitleTextBlockStyle}" Foreground="#FFD93B18" />
-                    <StackPanel x:Name="GuestOffersList" Spacing="8" />
-                </StackPanel>
-
-                <!-- Live Active & Recent Transfers (Progress, Speed & Errors) -->
-                <StackPanel x:Name="TransfersPanel" Spacing="8" Visibility="Collapsed">
-                    <Grid ColumnDefinitions="*,Auto">
-                        <TextBlock Text="Transfers / 实时传输进度" Style="{ThemeResource SubtitleTextBlockStyle}" />
-                        <TextBlock Grid.Column="1" x:Name="TransfersSummaryText" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                    </Grid>
-                    <StackPanel x:Name="TransfersList" Spacing="8" />
-                </StackPanel>
-
-                <!-- Received Text & Clipboard Inbox -->
-                <StackPanel x:Name="ReceivedTextsPanel" Spacing="8" Visibility="Collapsed">
-                    <TextBlock Text="Received Text &amp; Clipboard / 收到的文本与剪贴板" Style="{ThemeResource SubtitleTextBlockStyle}" />
-                    <StackPanel x:Name="ReceivedTextsList" Spacing="8" />
-                </StackPanel>
-
-                <!-- 4-Category Send Selector (Files / Folder / Text / Clipboard) -->
-                <StackPanel Spacing="10">
-                    <TextBlock Text="Select Content to Send / 选择要发送的内容（支持拖放文件/文件夹到窗口）" Style="{ThemeResource SubtitleTextBlockStyle}" />
-                    <Grid ColumnDefinitions="*,*,*,*" ColumnSpacing="12">
-                        <Button Grid.Column="0" HorizontalAlignment="Stretch" Padding="12,16" Click="OnPickFilesClick">
-                            <StackPanel Spacing="6" HorizontalAlignment="Center">
-                                <FontIcon Glyph="&#xE8A5;" FontSize="22" Foreground="#FFD93B18" />
-                                <TextBlock Text="Files / 文件" FontWeight="SemiBold" HorizontalAlignment="Center" />
-                            </StackPanel>
-                        </Button>
-                        <Button Grid.Column="1" HorizontalAlignment="Stretch" Padding="12,16" Click="OnPickFolderClick">
-                            <StackPanel Spacing="6" HorizontalAlignment="Center">
-                                <FontIcon Glyph="&#xE8B7;" FontSize="22" Foreground="#FFD93B18" />
-                                <TextBlock Text="Folder / 文件夹" FontWeight="SemiBold" HorizontalAlignment="Center" />
-                            </StackPanel>
-                        </Button>
-                        <Button Grid.Column="2" HorizontalAlignment="Stretch" Padding="12,16" Click="OnComposeTextClick">
-                            <StackPanel Spacing="6" HorizontalAlignment="Center">
-                                <FontIcon Glyph="&#xE8E4;" FontSize="22" Foreground="#FFD93B18" />
-                                <TextBlock Text="Text / 文本" FontWeight="SemiBold" HorizontalAlignment="Center" />
-                            </StackPanel>
-                        </Button>
-                        <Button Grid.Column="3" HorizontalAlignment="Stretch" Padding="12,16" Click="OnStageClipboardClick">
-                            <StackPanel Spacing="6" HorizontalAlignment="Center">
-                                <FontIcon Glyph="&#xE77F;" FontSize="22" Foreground="#FFD93B18" />
-                                <TextBlock Text="Clipboard / 剪贴板" FontWeight="SemiBold" HorizontalAlignment="Center" />
-                            </StackPanel>
-                        </Button>
-                    </Grid>
-                </StackPanel>
-
-                <!-- Staged Selection Queue -->
-                <StackPanel x:Name="StagedPanel" Spacing="8" Visibility="Collapsed">
-                    <Grid ColumnDefinitions="*,Auto">
-                        <TextBlock x:Name="StagedHeader" Text="Selection" Style="{ThemeResource BodyStrongTextBlockStyle}" VerticalAlignment="Center" />
-                        <Button Grid.Column="1" Content="Clear / 清空" Click="OnClearStagedClick" />
-                    </Grid>
-                    <StackPanel x:Name="StagedList" Spacing="6" />
-                </StackPanel>
-
-                <!-- Target IP:Port + Send Button -->
-                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
-                    <TextBox x:Name="TargetAddrBox" PlaceholderText="Target IP:Port (e.g. 192.168.40.214:53318) or click a nearby device below" />
-                    <Button Grid.Column="1" x:Name="SendQueueBtn" Content="Send Queue / 发送" Style="{ThemeResource AccentButtonStyle}" Click="OnSendQueueClick" />
-                </Grid>
-
-                <!-- Discovered Nearby LAN Devices -->
-                <StackPanel Spacing="8">
-                    <Grid ColumnDefinitions="*,Auto">
-                        <TextBlock Text="Nearby Devices (LAN mDNS) / 附近发现的设备" Style="{ThemeResource SubtitleTextBlockStyle}" />
-                        <TextBlock Grid.Column="1" x:Name="PeersCountText" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                    </Grid>
-                    <StackPanel x:Name="PeersList" Spacing="8" />
-                </StackPanel>
-
-                <!-- Collapsible Engine Output / Diagnostics Log -->
-                <Expander Header="Engine Output / 诊断输出" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" IsExpanded="False">
-                    <TextBox x:Name="OutputBox" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="84" FontFamily="Consolas" FontSize="12" />
-                </Expander>
-            </StackPanel>
-        </ScrollViewer>
+                            <Grid Visibility="{x:Bind Model.HasTransfers, Mode=OneWay}">
+                                <TextBlock
+                                    VerticalAlignment="Center"
+                                    AutomationProperties.HeadingLevel="Level1"
+                                    Style="{StaticResource BodyStrongTextBlockStyle}"
+                                    Text="{x:Bind local:Words.Activity}" />
+                                <HyperlinkButton
+                                    HorizontalAlignment="Right"
+                                    Click="{x:Bind ClearFinished}"
+                                    Content="{x:Bind local:Words.ActionClearFinished}"
+                                    IsEnabled="{x:Bind Model.HasFinished, Mode=OneWay}" />
+                            </Grid>
+                        </StackPanel>
+                    </ListView.Header>
+                </ListView>
+                <!-- Created when it is needed. -->
+                <ContentControl x:Name="SettingsPlace" Grid.Row="1" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
+            </Grid>
+        </NavigationView>
     </Grid>
 </Window>

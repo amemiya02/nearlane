@@ -1,91 +1,17 @@
 #ifndef NEARLANE_FFI_H
 #define NEARLANE_FFI_H
 
-#include <stdbool.h>
-#include <stdint.h>
+/// Starts the engine of this process, unless it is running. `config` is JSON:
+/// {"data_dir", "receive_dir", "device_name"}. Returns {"ok": null} or {"error": {"code", "detail"}}.
+char *nearlane_start(const char *config);
 
-#ifdef __cplusplus
-extern "C" {
+/// Handles one request and returns the reply, both JSON. Blocks, for up to half a minute with "wait".
+char *nearlane_call(const char *request);
+
+/// Stops the engine and returns once everything is stored.
+void nearlane_stop(void);
+
+/// Frees what the functions above return.
+void nearlane_free_string(char *string);
+
 #endif
-
-typedef struct MobileNodeHandle MobileNodeHandle;
-
-MobileNodeHandle *nearlane_mobile_start(
-    const char *data_dir,
-    const char *device_name,
-    bool enable_mdns
-);
-
-MobileNodeHandle *nearlane_mobile_start_with_dirs(
-    const char *data_dir,
-    const char *receive_dir,
-    const char *device_name,
-    bool enable_mdns
-);
-
-void nearlane_mobile_stop(MobileNodeHandle *handle);
-
-char *nearlane_mobile_status_json(const MobileNodeHandle *handle);
-
-bool nearlane_mobile_set_visibility(
-    const MobileNodeHandle *handle,
-    const char *mode
-);
-
-bool nearlane_mobile_guest_respond(
-    const MobileNodeHandle *handle,
-    const char *offer_id,
-    bool accept,
-    bool block_peer
-);
-
-char *nearlane_mobile_pair_open(const MobileNodeHandle *handle);
-
-char *nearlane_mobile_pair_join(
-    const MobileNodeHandle *handle,
-    const char *qr_uri,
-    const char *override_addr
-);
-
-char *nearlane_mobile_pair_request(
-    const MobileNodeHandle *handle,
-    const char *target_addr
-);
-
-char *nearlane_mobile_fleet_revoke(
-    const MobileNodeHandle *handle,
-    const char *spki_hex
-);
-
-char *nearlane_mobile_send_files(
-    const MobileNodeHandle *handle,
-    const char *target_addr,
-    const char *fleet_spki_hex,
-    const char *paths_json
-);
-
-char *nearlane_mobile_send_text(
-    const MobileNodeHandle *handle,
-    const char *target_addr,
-    const char *fleet_spki_hex,
-    const char *text,
-    bool is_clipboard
-);
-
-void nearlane_mobile_dismiss_text(
-    const MobileNodeHandle *handle,
-    const char *transfer_id_hex
-);
-
-void nearlane_mobile_dismiss_transfer(
-    const MobileNodeHandle *handle,
-    const char *transfer_id_hex
-);
-
-void nearlane_mobile_free_string(char *ptr);
-
-#ifdef __cplusplus
-}
-#endif
-
-#endif /* NEARLANE_FFI_H */

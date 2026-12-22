@@ -1,4 +1,4 @@
-//! TLS 1.3 mTLS config builders with custom P-256 `SigningKey` and SPKI-pinning cert verifiers (§5.1).
+//! TLS 1.3 mTLS config builders with custom P-256 `SigningKey` and SPKI-pinning cert verifiers.
 //!
 //! - Uses `rustls` + `aws-lc-rs` TLS 1.3 ONLY (AES-256-GCM / ChaCha20-Poly1305)
 //! - Explicitly disables 0-RTT (`max_early_data_size = 0`)
@@ -8,28 +8,25 @@
 use std::fmt;
 use std::sync::Arc;
 
-use parking_lot::RwLock;
-use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ECDSA_P256_SHA256};
+use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::aws_lc_rs::sign::any_ecdsa_type;
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::sign::{CertifiedKey, Signer, SigningKey as RustlsSigningKey};
+use rustls::sign::CertifiedKey;
 use rustls::{
-    ClientConfig, DigitallySignedStruct, DistinguishedName as RustlsDn, Error as TlsError,
-    ServerConfig, SignatureAlgorithm, SignatureScheme,
+    ClientConfig, DigitallySignedStruct, DistinguishedName as RustlsDn, Error as TlsError, ServerConfig,
+    SignatureScheme,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use x509_parser::prelude::FromDer;
 
-use crate::fleet::FleetRoster;
-use crate::keys::{IdentityError, IdentitySigner, SoftwareIdentityKey, SpkiHash};
+use crate::keys::{DeviceKey, IdentityError, SpkiHash};
 
 /// TLS 1.3 exporter label for 6-digit SAS verification codes.
 pub const EXPORTER_LABEL_SAS: &[u8] = b"EXPORTER-nearlane-sas-v1";
-/// TLS 1.3 exporter label for multi-path secondary connection binding proofs.
-pub const EXPORTER_LABEL_PATH_BIND: &[u8] = b"EXPORTER-nearlane-path-bind-v1";
 
-/// Build the `aws-lc-rs` crypto provider preferring TLS 1.3 AES-256-GCM & ChaCha20-Poly1305 (§5.1).
+/// Build the `aws-lc-rs` crypto provider preferring TLS 1.3 AES-256-GCM & ChaCha20-Poly1305.
 /// `TLS13_AES_128_GCM_SHA256` is included last because RFC 9001 §5.2 requires it for QUIC Initial packets.
 pub fn nearlane_crypto_provider() -> Arc<CryptoProvider> {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
@@ -41,123 +38,18 @@ pub fn nearlane_crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(provider)
 }
 
-/// Self-signed X.509 certificate carrying the device's P-256 SPKI.
-pub fn generate_self_signed_cert(
-    key: &SoftwareIdentityKey,
-    common_name: &str,
-) -> Result<CertificateDer<'static>, IdentityError> {
-    let pkcs8_der = key.to_pkcs8_der()?;
-    let rcgen_key = KeyPair::try_from(&PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_der)))
-        .map_err(|e| IdentityError::Cert(e.to_string()))?;
-    let mut params = CertificateParams::new(vec!["nearlane.local".to_string()])
-        .map_err(|e| IdentityError::Cert(e.to_string()))?;
-    let mut dn = DistinguishedName::new();
-    dn.push(DnType::CommonName, common_name);
-    params.distinguished_name = dn;
-    let cert = params
-        .self_signed(&rcgen_key)
-        .map_err(|e| IdentityError::Cert(e.to_string()))?;
-    Ok(cert.der().clone())
-}
-
-/// Custom certificate generation using an arbitrary `IdentitySigner` (including hardware Secure Enclave/TPM).
-struct HardwareRcgenSigner {
-    signer: Arc<dyn IdentitySigner>,
-    /// Raw uncompressed SEC1 P-256 point (`0x04 || X || Y`, 65 bytes), because `rcgen::PublicKeyData::der_bytes`
-    /// provides the BIT STRING payload that `rcgen` wraps inside the X.509 SubjectPublicKeyInfo sequence.
-    raw_public_key_bytes: Vec<u8>,
-}
-
-impl rcgen::PublicKeyData for HardwareRcgenSigner {
-    fn der_bytes(&self) -> &[u8] {
-        &self.raw_public_key_bytes
-    }
-
-    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
-        &PKCS_ECDSA_P256_SHA256
-    }
-}
-
-impl rcgen::SigningKey for HardwareRcgenSigner {
-    fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
-        self.signer
-            .sign_ecdsa_sha256(msg)
-            .map_err(|_| rcgen::Error::RemoteKeyError)
-    }
-}
-
-/// Generate a self-signed X.509 cert signed directly via any `IdentitySigner` (hardware or software).
-pub fn generate_self_signed_cert_for_signer(
-    signer: Arc<dyn IdentitySigner>,
-    common_name: &str,
-) -> Result<CertificateDer<'static>, IdentityError> {
-    use p256::pkcs8::DecodePublicKey;
-    let vk = p256::ecdsa::VerifyingKey::from_public_key_der(signer.spki_der())
-        .map_err(|e| IdentityError::Cert(e.to_string()))?;
-    let raw_public_key_bytes = vk.to_encoded_point(false).as_bytes().to_vec();
-
-    let mut params = CertificateParams::new(vec!["nearlane.local".to_string()])
-        .map_err(|e| IdentityError::Cert(e.to_string()))?;
-    let mut dn = DistinguishedName::new();
-    dn.push(DnType::CommonName, common_name);
-    params.distinguished_name = dn;
-    let rcgen_signer = HardwareRcgenSigner {
-        signer,
-        raw_public_key_bytes,
-    };
-    let cert = params
-        .self_signed(&rcgen_signer)
-        .map_err(|e| IdentityError::Cert(e.to_string()))?;
-    Ok(cert.der().clone())
-}
-
-/// Custom `rustls::sign::SigningKey` delegating TLS 1.3 CertificateVerify directly to `IdentitySigner`.
-#[derive(Debug)]
-struct RustlsIdentitySigningKey {
-    inner: Arc<dyn IdentitySigner>,
-}
-
-#[derive(Debug)]
-struct RustlsIdentitySigner {
-    inner: Arc<dyn IdentitySigner>,
-}
-
-impl Signer for RustlsIdentitySigner {
-    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, TlsError> {
-        self.inner
-            .sign_ecdsa_sha256(message)
-            .map_err(|e| TlsError::General(format!("identity signer failed: {e}")))
-    }
-
-    fn scheme(&self) -> SignatureScheme {
-        SignatureScheme::ECDSA_NISTP256_SHA256
-    }
-}
-
-impl RustlsSigningKey for RustlsIdentitySigningKey {
-    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
-        if offered.contains(&SignatureScheme::ECDSA_NISTP256_SHA256) {
-            Some(Box::new(RustlsIdentitySigner {
-                inner: Arc::clone(&self.inner),
-            }))
-        } else {
-            None
-        }
-    }
-
-    fn algorithm(&self) -> SignatureAlgorithm {
-        SignatureAlgorithm::ECDSA
-    }
-}
-
-/// Build a `CertifiedKey` backed by `IdentitySigner`.
-pub fn build_certified_key(
-    signer: Arc<dyn IdentitySigner>,
-    common_name: &str,
-) -> Result<Arc<CertifiedKey>, IdentityError> {
-    let cert = generate_self_signed_cert_for_signer(Arc::clone(&signer), common_name)?;
-    let signing_key: Arc<dyn RustlsSigningKey> = Arc::new(RustlsIdentitySigningKey { inner: signer });
-    Ok(Arc::new(CertifiedKey::new(vec![cert], signing_key)))
+/// A self-signed certificate for `key`. Peers look only at the key inside it.
+fn certified_key(key: &DeviceKey, common_name: &str) -> Result<Arc<CertifiedKey>, IdentityError> {
+    let cert_error = |e: &dyn fmt::Display| IdentityError::Cert(e.to_string());
+    let pkcs8 = key.to_pkcs8_der()?;
+    let private = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8.as_slice()));
+    let key_pair = KeyPair::try_from(&private).map_err(|e| cert_error(&e))?;
+    let mut params = CertificateParams::new(vec!["nearlane.local".to_string()]).map_err(|e| cert_error(&e))?;
+    params.distinguished_name = DistinguishedName::new();
+    params.distinguished_name.push(DnType::CommonName, common_name);
+    let cert = params.self_signed(&key_pair).map_err(|e| cert_error(&e))?;
+    let signing_key = any_ecdsa_type(&private).map_err(|e| cert_error(&e))?;
+    Ok(Arc::new(CertifiedKey::new(vec![cert.der().clone()], signing_key)))
 }
 
 /// Extract raw SPKI DER bytes and full 32-byte `SpkiHash` from a peer's X.509 DER certificate.
@@ -169,11 +61,9 @@ pub fn extract_spki_from_cert(cert: &CertificateDer<'_>) -> Result<(Vec<u8>, Spk
     Ok((spki_der, hash))
 }
 
-/// Trust policy enforced by `SpkiPinVerifier`.
-#[derive(Clone)]
+/// Which peers a connection accepts.
+#[derive(Debug, Clone, Copy)]
 pub enum TrustPolicy {
-    /// Accept only active, non-revoked Fleet members.
-    FleetOnly(Arc<RwLock<FleetRoster>>),
     /// Accept only a specific pinned SPKI hash (QR pairing).
     PinExact(SpkiHash),
     /// Accept any structurally valid P-256 self-signed certificate (Guest mode & SAS pairing;
@@ -181,17 +71,7 @@ pub enum TrustPolicy {
     AcceptAnyP256,
 }
 
-impl fmt::Debug for TrustPolicy {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            TrustPolicy::FleetOnly(_) => write!(f, "TrustPolicy::FleetOnly"),
-            TrustPolicy::PinExact(h) => write!(f, "TrustPolicy::PinExact({h})"),
-            TrustPolicy::AcceptAnyP256 => write!(f, "TrustPolicy::AcceptAnyP256"),
-        }
-    }
-}
-
-/// Mutual-TLS certificate verifier that pins SPKI and ignores certificate validity timestamps (§5.1).
+/// Mutual-TLS certificate verifier that pins SPKI and ignores certificate validity timestamps.
 #[derive(Debug)]
 pub struct SpkiPinVerifier {
     policy: TrustPolicy,
@@ -201,32 +81,18 @@ pub struct SpkiPinVerifier {
 impl SpkiPinVerifier {
     pub fn new(policy: TrustPolicy) -> Self {
         let provider = nearlane_crypto_provider();
-        Self {
-            policy,
-            supported_algs: provider.signature_verification_algorithms,
-        }
+        Self { policy, supported_algs: provider.signature_verification_algorithms }
     }
 
     fn verify_spki_allowed(&self, cert: &CertificateDer<'_>) -> Result<(), TlsError> {
-        // Deliberately ignore cert.validity() (not_before / not_after) per §5.1 offline clock rule.
+        // Validity dates are ignored: a device that is never online may have a wrong clock.
         let (_spki_der, hash) = extract_spki_from_cert(cert)?;
         match &self.policy {
-            TrustPolicy::FleetOnly(roster) => {
-                if roster.read().is_trusted_member(&hash) {
-                    Ok(())
-                } else {
-                    Err(TlsError::InvalidCertificate(
-                        rustls::CertificateError::UnknownIssuer,
-                    ))
-                }
-            }
             TrustPolicy::PinExact(expected) => {
                 if hash == *expected {
                     Ok(())
                 } else {
-                    Err(TlsError::InvalidCertificate(
-                        rustls::CertificateError::NotValidForName,
-                    ))
+                    Err(TlsError::InvalidCertificate(rustls::CertificateError::NotValidForName))
                 }
             }
             TrustPolicy::AcceptAnyP256 => Ok(()),
@@ -322,11 +188,7 @@ impl rustls::server::ResolvesServerCert for SingleCertResolver {
 }
 
 impl rustls::client::ResolvesClientCert for SingleCertResolver {
-    fn resolve(
-        &self,
-        _root_hint_subjects: &[&[u8]],
-        _sigschemes: &[SignatureScheme],
-    ) -> Option<Arc<CertifiedKey>> {
+    fn resolve(&self, _root_hint_subjects: &[&[u8]], _sigschemes: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
         Some(Arc::clone(&self.0))
     }
 
@@ -335,14 +197,14 @@ impl rustls::client::ResolvesClientCert for SingleCertResolver {
     }
 }
 
-/// Build a mutual-TLS 1.3 `ServerConfig` with 0-RTT strictly disabled (§5.1, D5).
+/// Build a mutual-TLS 1.3 `ServerConfig` with 0-RTT strictly disabled.
 pub fn build_server_tls_config(
-    signer: Arc<dyn IdentitySigner>,
+    key: &DeviceKey,
     common_name: &str,
     client_policy: TrustPolicy,
     alpns: Vec<Vec<u8>>,
 ) -> Result<ServerConfig, IdentityError> {
-    let cert_key = build_certified_key(signer, common_name)?;
+    let cert_key = certified_key(key, common_name)?;
     let verifier = Arc::new(SpkiPinVerifier::new(client_policy));
     let mut cfg = ServerConfig::builder_with_provider(nearlane_crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -355,14 +217,14 @@ pub fn build_server_tls_config(
     Ok(cfg)
 }
 
-/// Build a mutual-TLS 1.3 `ClientConfig` with 0-RTT strictly disabled (§5.1, D5).
+/// Build a mutual-TLS 1.3 `ClientConfig` with 0-RTT strictly disabled.
 pub fn build_client_tls_config(
-    signer: Arc<dyn IdentitySigner>,
+    key: &DeviceKey,
     common_name: &str,
     server_policy: TrustPolicy,
     alpns: Vec<Vec<u8>>,
 ) -> Result<ClientConfig, IdentityError> {
-    let cert_key = build_certified_key(signer, common_name)?;
+    let cert_key = certified_key(key, common_name)?;
     let verifier = Arc::new(SpkiPinVerifier::new(server_policy));
     let mut cfg = ClientConfig::builder_with_provider(nearlane_crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -379,32 +241,16 @@ pub fn build_client_tls_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::KeyStorageKind;
 
     #[test]
-    fn tls_configs_build_and_extract_spki_matches() {
-        let key = Arc::new(SoftwareIdentityKey::generate(KeyStorageKind::EphemeralMemory));
-        let ck = build_certified_key(key.clone(), "test-node").unwrap();
-        let (spki_der, spki_hash) = extract_spki_from_cert(&ck.cert[0]).unwrap();
-        assert_eq!(spki_der, key.spki_der());
-        assert_eq!(spki_hash, key.spki_hash());
+    fn certificates_carry_the_device_key_and_early_data_stays_off() {
+        let key = DeviceKey::generate();
+        let certified = certified_key(&key, "访客 device").unwrap();
+        let (spki_der, spki_hash) = extract_spki_from_cert(&certified.cert[0]).unwrap();
+        assert_eq!((spki_der.as_slice(), spki_hash), (key.spki_der(), key.spki_hash()));
 
-        let srv = build_server_tls_config(
-            key.clone(),
-            "test-node",
-            TrustPolicy::AcceptAnyP256,
-            vec![nearlane_proto::ALPN_TRANSFER.to_vec()],
-        )
-        .unwrap();
-        assert_eq!(srv.max_early_data_size, 0);
-
-        let cli = build_client_tls_config(
-            key,
-            "test-node",
-            TrustPolicy::PinExact(spki_hash),
-            vec![nearlane_proto::ALPN_TRANSFER.to_vec()],
-        )
-        .unwrap();
-        assert!(!cli.enable_early_data);
+        let anyone = TrustPolicy::AcceptAnyP256;
+        assert_eq!(build_server_tls_config(&key, "x", anyone, vec![]).unwrap().max_early_data_size, 0);
+        assert!(!build_client_tls_config(&key, "x", anyone, vec![]).unwrap().enable_early_data);
     }
 }

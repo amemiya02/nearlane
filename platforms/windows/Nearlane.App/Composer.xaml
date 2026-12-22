@@ -1,0 +1,136 @@
+<UserControl
+    x:Class="Nearlane.App.Composer"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:Nearlane.App">
+
+    <Grid Style="{StaticResource Card}">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <Grid ColumnSpacing="{StaticResource SpaceInset}">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <!-- Coloured for the user's own devices, pale while away. -->
+            <Grid
+                Width="36"
+                Height="36"
+                CornerRadius="{StaticResource BadgeCorners}"
+                Opacity="{x:Bind Model.Recipient.Opacity, Mode=OneWay}">
+                <Border Background="{ThemeResource SubtleFillColorSecondaryBrush}" />
+                <Border Background="{ThemeResource BrandFillBrush}" Visibility="{x:Bind Model.Recipient.IsOwn, Mode=OneWay}" />
+                <FontIcon FontSize="18" Glyph="{x:Bind Model.Recipient.Symbol, Mode=OneWay}" />
+                <FontIcon
+                    FontSize="18"
+                    Foreground="{ThemeResource OnBrandBrush}"
+                    Glyph="{x:Bind Model.Recipient.Symbol, Mode=OneWay}"
+                    Visibility="{x:Bind Model.Recipient.IsOwn, Mode=OneWay}" />
+            </Grid>
+            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                <TextBlock
+                    AutomationProperties.HeadingLevel="Level1"
+                    Style="{StaticResource BodyStrongTextBlockStyle}"
+                    Text="{x:Bind Model.Recipient.To, Mode=OneWay}"
+                    TextTrimming="CharacterEllipsis"
+                    TextWrapping="NoWrap" />
+                <TextBlock
+                    Style="{StaticResource Quiet}"
+                    Text="{x:Bind Model.Recipient.OfflineHint, Mode=OneWay}"
+                    Visibility="{x:Bind local:App.Unless(Model.Recipient.IsOnline), Mode=OneWay}" />
+            </StackPanel>
+        </Grid>
+
+        <ScrollViewer
+            Grid.Row="1"
+            HorizontalScrollBarVisibility="Auto"
+            HorizontalScrollMode="Auto"
+            VerticalScrollBarVisibility="Disabled"
+            VerticalScrollMode="Disabled"
+            Visibility="{x:Bind Model.Draft.HasFiles, Mode=OneWay}">
+            <ItemsRepeater ItemsSource="{x:Bind Model.Draft.Files}">
+                <ItemsRepeater.Layout>
+                    <StackLayout Orientation="Horizontal" Spacing="{StaticResource SpaceNear}" />
+                </ItemsRepeater.Layout>
+                <DataTemplate x:DataType="local:DraftFile">
+                    <Button
+                        MaxWidth="240"
+                        AutomationProperties.Name="{x:Bind RemoveLabel}"
+                        Click="Remove"
+                        Tag="{x:Bind}"
+                        ToolTipService.ToolTip="{x:Bind Path}">
+                        <Grid ColumnSpacing="{StaticResource SpaceNear}">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <FontIcon FontSize="16" Glyph="{x:Bind Symbol}" />
+                            <TextBlock Grid.Column="1" Style="{StaticResource Name}" Text="{x:Bind Name}" />
+                            <FontIcon Grid.Column="2" FontSize="12" Glyph="&#xE711;" />
+                        </Grid>
+                    </Button>
+                </DataTemplate>
+            </ItemsRepeater>
+        </ScrollViewer>
+
+        <TextBox
+            x:Name="Message"
+            Grid.Row="2"
+            MaxHeight="180"
+            AcceptsReturn="True"
+            AutomationProperties.Name="{x:Bind local:Words.ComposeMessage}"
+            KeyboardAcceleratorPlacementMode="Hidden"
+            Paste="PasteIntoMessage"
+            PlaceholderText="{x:Bind local:Words.ComposeMessage}"
+            ScrollViewer.VerticalScrollBarVisibility="Auto"
+            Text="{x:Bind Model.Draft.Message, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+            TextWrapping="Wrap">
+            <TextBox.KeyboardAccelerators>
+                <!-- Otherwise the text box takes it for a new line. -->
+                <KeyboardAccelerator Key="Enter" Invoked="SendByKey" Modifiers="Control" />
+            </TextBox.KeyboardAccelerators>
+        </TextBox>
+
+        <Grid Grid.Row="3" ColumnSpacing="{StaticResource SpaceNear}">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <!-- What does not fit moves into its menu. -->
+            <CommandBar HorizontalAlignment="Left" Background="Transparent" DefaultLabelPosition="Right">
+                <AppBarButton Click="{x:Bind AddFiles}" Label="{x:Bind local:Words.ComposeAddFiles}">
+                    <AppBarButton.Icon>
+                        <FontIcon Glyph="&#xE8E5;" />
+                    </AppBarButton.Icon>
+                </AppBarButton>
+                <AppBarButton Click="{x:Bind AddFolder}" Label="{x:Bind local:Words.ComposeAddFolder}">
+                    <AppBarButton.Icon>
+                        <FontIcon Glyph="&#xE8F4;" />
+                    </AppBarButton.Icon>
+                </AppBarButton>
+                <AppBarButton Click="{x:Bind Paste}" Label="{x:Bind local:Words.ComposePaste}">
+                    <AppBarButton.Icon>
+                        <FontIcon Glyph="&#xE77F;" />
+                    </AppBarButton.Icon>
+                </AppBarButton>
+            </CommandBar>
+            <Button
+                Grid.Column="1"
+                VerticalAlignment="Center"
+                Click="{x:Bind Send}"
+                Content="{x:Bind local:Words.ActionSend}"
+                IsEnabled="{x:Bind Model.CanSend, Mode=OneWay}"
+                Style="{StaticResource AccentButtonStyle}">
+                <Button.KeyboardAccelerators>
+                    <KeyboardAccelerator Key="Enter" Modifiers="Control" />
+                </Button.KeyboardAccelerators>
+            </Button>
+        </Grid>
+    </Grid>
+</UserControl>

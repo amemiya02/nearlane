@@ -1,6 +1,3 @@
-# Pinned to the local installed stable toolchain supporting Rust Edition 2024.
-# Target baseline per architecture-v1.1.md §3.3 is Rust 1.100 (Edition 2024);
-# update channel to "1.100.0" once installed on CI/developer hosts.
 [toolchain]
 channel = "stable"
 components = ["rustfmt", "clippy"]

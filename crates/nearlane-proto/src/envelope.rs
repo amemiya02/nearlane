@@ -1,12 +1,10 @@
-//! Bounded frame envelope encoder/decoder: `type: varint | length: varint | payload: postcard`.
+//! How frames travel: `type | length | payload`, with the numbers as LEB128 and the payload in postcard.
 
-use std::io::{self, Read, Write};
+use std::io;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-
-use crate::frame_type;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 #[derive(Debug, Error)]
 pub enum ProtoError {
@@ -15,7 +13,7 @@ pub enum ProtoError {
     #[error("malformed varint encoding")]
     InvalidVarint,
     #[error("frame length {declared} exceeds limit {limit}")]
-    FrameTooLarge { declared: usize, limit: usize },
+    FrameTooLarge { declared: u64, limit: usize },
     #[error("unknown critical frame type 0x{0:x}")]
     UnknownCriticalFrame(u64),
     #[error("postcard serialization error: {0}")]
@@ -28,288 +26,74 @@ pub enum ProtoError {
     Io(#[from] io::Error),
 }
 
-/// Raw decoded envelope before typed payload decoding.
+/// A frame whose payload was not looked at yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawEnvelope {
     pub frame_type: u64,
     pub payload: Vec<u8>,
 }
 
-/// Encode unsigned LEB128 varint into `out`.
-pub fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
-    loop {
-        let mut byte = (v & 0x7F) as u8;
-        v >>= 7;
-        if v != 0 {
-            byte |= 0x80;
+fn encode_varint(mut value: u64, out: &mut Vec<u8>) {
+    while value >= 0x80 {
+        out.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+/// Returns `None` if the stream ends before the number. Each number has only one valid form.
+async fn read_varint<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<u64>, ProtoError> {
+    let (mut value, mut byte) = (0, [0]);
+    for i in 0..10 {
+        if reader.read(&mut byte).await? == 0 {
+            return if i == 0 { Ok(None) } else { Err(ProtoError::UnexpectedEof) };
         }
-        out.push(byte);
-        if v == 0 {
+        let [byte] = byte;
+        if i == 9 && byte > 1 {
             break;
         }
-    }
-}
-
-/// Decode unsigned LEB128 varint from a byte slice, returning `(value, bytes_read)`.
-pub fn decode_varint_slice(buf: &[u8]) -> Result<(u64, usize), ProtoError> {
-    let mut val: u64 = 0;
-    let mut shift: u32 = 0;
-    for (i, &b) in buf.iter().enumerate() {
-        if i >= 10 || (i == 9 && b > 1) {
-            return Err(ProtoError::InvalidVarint);
+        value |= u64::from(byte & 0x7f) << (7 * i);
+        if byte & 0x80 == 0 {
+            return if i > 0 && byte == 0 { Err(ProtoError::InvalidVarint) } else { Ok(Some(value)) };
         }
-        val |= u64::from(b & 0x7F) << shift;
-        if (b & 0x80) == 0 {
-            // Reject non-canonical trailing zeros (e.g., 0x80 0x00)
-            if i > 0 && b == 0 {
-                return Err(ProtoError::InvalidVarint);
-            }
-            return Ok((val, i + 1));
-        }
-        shift += 7;
-    }
-    Err(ProtoError::UnexpectedEof)
-}
-
-/// Read unsigned LEB128 varint synchronously.
-pub fn read_varint_sync<R: Read>(reader: &mut R) -> Result<Option<u64>, ProtoError> {
-    let mut val: u64 = 0;
-    let mut shift: u32 = 0;
-    let mut byte = [0u8; 1];
-    for i in 0..10 {
-        match reader.read(&mut byte) {
-            Ok(0) => {
-                if i == 0 {
-                    return Ok(None);
-                }
-                return Err(ProtoError::UnexpectedEof);
-            }
-            Ok(_) => {}
-            Err(e) => return Err(ProtoError::Io(e)),
-        }
-        let b = byte[0];
-        if i == 9 && b > 1 {
-            return Err(ProtoError::InvalidVarint);
-        }
-        val |= u64::from(b & 0x7F) << shift;
-        if (b & 0x80) == 0 {
-            if i > 0 && b == 0 {
-                return Err(ProtoError::InvalidVarint);
-            }
-            return Ok(Some(val));
-        }
-        shift += 7;
     }
     Err(ProtoError::InvalidVarint)
 }
 
-/// Read unsigned LEB128 varint asynchronously.
-pub async fn read_varint_async<R: AsyncRead + Unpin>(
+pub(crate) fn encode_envelope<T: Serialize>(frame_type: u64, value: &T, limit: usize) -> Result<Vec<u8>, ProtoError> {
+    let payload = postcard::to_allocvec(value).map_err(|err| ProtoError::Encode(err.to_string()))?;
+    encode_raw_envelope(frame_type, &payload, limit)
+}
+
+pub fn encode_raw_envelope(frame_type: u64, payload: &[u8], limit: usize) -> Result<Vec<u8>, ProtoError> {
+    if payload.len() > limit {
+        return Err(ProtoError::FrameTooLarge { declared: payload.len() as u64, limit });
+    }
+    let mut bytes = Vec::with_capacity(16 + payload.len());
+    encode_varint(frame_type, &mut bytes);
+    encode_varint(payload.len() as u64, &mut bytes);
+    bytes.extend_from_slice(payload);
+    Ok(bytes)
+}
+
+/// Ignores fields at the end, which newer versions may add.
+pub(crate) fn decode_forward_compat<'a, T: Deserialize<'a>>(payload: &'a [u8]) -> Result<T, ProtoError> {
+    let (value, _newer) = postcard::take_from_bytes(payload).map_err(|err| ProtoError::Decode(err.to_string()))?;
+    Ok(value)
+}
+
+/// Returns `None` at the end of the stream. Allocates nothing for frames longer than `limit`.
+pub async fn read_envelope<R: AsyncRead + Unpin>(
     reader: &mut R,
-) -> Result<Option<u64>, ProtoError> {
-    let mut val: u64 = 0;
-    let mut shift: u32 = 0;
-    let mut byte = [0u8; 1];
-    for i in 0..10 {
-        let n = reader.read(&mut byte).await?;
-        if n == 0 {
-            if i == 0 {
-                return Ok(None);
-            }
-            return Err(ProtoError::UnexpectedEof);
-        }
-        let b = byte[0];
-        if i == 9 && b > 1 {
-            return Err(ProtoError::InvalidVarint);
-        }
-        val |= u64::from(b & 0x7F) << shift;
-        if (b & 0x80) == 0 {
-            if i > 0 && b == 0 {
-                return Err(ProtoError::InvalidVarint);
-            }
-            return Ok(Some(val));
-        }
-        shift += 7;
-    }
-    Err(ProtoError::InvalidVarint)
-}
-
-/// Encode any serializable payload into a framed byte buffer, enforcing `max_len`.
-pub fn encode_envelope<T: Serialize>(
-    frame_ty: u64,
-    value: &T,
-    max_len: usize,
-) -> Result<Vec<u8>, ProtoError> {
-    let payload = postcard::to_allocvec(value).map_err(|e| ProtoError::Encode(e.to_string()))?;
-    if payload.len() > max_len {
-        return Err(ProtoError::FrameTooLarge {
-            declared: payload.len(),
-            limit: max_len,
-        });
-    }
-    let mut buf = Vec::with_capacity(16 + payload.len());
-    encode_varint(frame_ty, &mut buf);
-    encode_varint(payload.len() as u64, &mut buf);
-    buf.extend_from_slice(&payload);
-    Ok(buf)
-}
-
-/// Encode raw payload bytes into a framed byte buffer.
-pub fn encode_raw_envelope(
-    frame_ty: u64,
-    payload: &[u8],
-    max_len: usize,
-) -> Result<Vec<u8>, ProtoError> {
-    if payload.len() > max_len {
-        return Err(ProtoError::FrameTooLarge {
-            declared: payload.len(),
-            limit: max_len,
-        });
-    }
-    let mut buf = Vec::with_capacity(16 + payload.len());
-    encode_varint(frame_ty, &mut buf);
-    encode_varint(payload.len() as u64, &mut buf);
-    buf.extend_from_slice(payload);
-    Ok(buf)
-}
-
-/// Decode a payload struct with forward-compatible trailing-byte tolerance (§5.7).
-///
-/// Uses `postcard::take_from_bytes` so fields appended at the end of a struct in newer
-/// minor versions are silently ignored within the already-bounded frame payload.
-pub fn decode_forward_compat<'a, T: Deserialize<'a>>(payload: &'a [u8]) -> Result<T, ProtoError> {
-    let (val, _trailing) =
-        postcard::take_from_bytes::<T>(payload).map_err(|e| ProtoError::Decode(e.to_string()))?;
-    Ok(val)
-}
-
-/// Read a single bounded envelope synchronously. Never allocates before validating `length <= max_len`.
-pub fn read_envelope_sync<R: Read>(
-    reader: &mut R,
-    max_len: usize,
+    limit: usize,
 ) -> Result<Option<RawEnvelope>, ProtoError> {
-    let Some(ft) = read_varint_sync(reader)? else {
-        return Ok(None);
-    };
-    let len_u64 = read_varint_sync(reader)?.ok_or(ProtoError::UnexpectedEof)?;
-    let len = usize::try_from(len_u64).map_err(|_| ProtoError::FrameTooLarge {
-        declared: usize::MAX,
-        limit: max_len,
+    let Some(frame_type) = read_varint(reader).await? else { return Ok(None) };
+    let declared = read_varint(reader).await?.ok_or(ProtoError::UnexpectedEof)?;
+    let len = usize::try_from(declared).ok().filter(|len| *len <= limit);
+    let mut payload = vec![0; len.ok_or(ProtoError::FrameTooLarge { declared, limit })?];
+    reader.read_exact(&mut payload).await.map_err(|err| match err.kind() {
+        io::ErrorKind::UnexpectedEof => ProtoError::UnexpectedEof,
+        _ => ProtoError::Io(err),
     })?;
-    if len > max_len {
-        return Err(ProtoError::FrameTooLarge {
-            declared: len,
-            limit: max_len,
-        });
-    }
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).map_err(|e| {
-        if e.kind() == io::ErrorKind::UnexpectedEof {
-            ProtoError::UnexpectedEof
-        } else {
-            ProtoError::Io(e)
-        }
-    })?;
-    Ok(Some(RawEnvelope {
-        frame_type: ft,
-        payload,
-    }))
-}
-
-/// Read a single bounded envelope asynchronously. Never allocates before validating `length <= max_len`.
-pub async fn read_envelope_async<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    max_len: usize,
-) -> Result<Option<RawEnvelope>, ProtoError> {
-    let Some(ft) = read_varint_async(reader).await? else {
-        return Ok(None);
-    };
-    let len_u64 = read_varint_async(reader)
-        .await?
-        .ok_or(ProtoError::UnexpectedEof)?;
-    let len = usize::try_from(len_u64).map_err(|_| ProtoError::FrameTooLarge {
-        declared: usize::MAX,
-        limit: max_len,
-    })?;
-    if len > max_len {
-        return Err(ProtoError::FrameTooLarge {
-            declared: len,
-            limit: max_len,
-        });
-    }
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).await.map_err(|e| {
-        if e.kind() == io::ErrorKind::UnexpectedEof {
-            ProtoError::UnexpectedEof
-        } else {
-            ProtoError::Io(e)
-        }
-    })?;
-    Ok(Some(RawEnvelope {
-        frame_type: ft,
-        payload,
-    }))
-}
-
-/// Write a framed payload synchronously.
-pub fn write_envelope_sync<W: Write, T: Serialize>(
-    writer: &mut W,
-    frame_ty: u64,
-    value: &T,
-    max_len: usize,
-) -> Result<(), ProtoError> {
-    let bytes = encode_envelope(frame_ty, value, max_len)?;
-    writer.write_all(&bytes)?;
-    Ok(())
-}
-
-/// Write a framed payload asynchronously.
-pub async fn write_envelope_async<W: AsyncWrite + Unpin, T: Serialize>(
-    writer: &mut W,
-    frame_ty: u64,
-    value: &T,
-    max_len: usize,
-) -> Result<(), ProtoError> {
-    let bytes = encode_envelope(frame_ty, value, max_len)?;
-    writer.write_all(&bytes).await?;
-    Ok(())
-}
-
-/// Handle an unknown frame type according to its critical bit (§5.4).
-pub fn handle_unknown_frame(ft: u64) -> Result<(), ProtoError> {
-    if frame_type::is_critical(ft) {
-        Err(ProtoError::UnknownCriticalFrame(ft))
-    } else {
-        Ok(())
-    }
-}
-
-/// Parse one raw envelope from an in-memory slice (useful for fuzzing and tests).
-pub fn decode_envelope_slice(buf: &[u8], max_len: usize) -> Result<(RawEnvelope, usize), ProtoError> {
-    let (ft, n1) = decode_varint_slice(buf)?;
-    let (len_u64, n2) = decode_varint_slice(&buf[n1..])?;
-    let len = usize::try_from(len_u64).map_err(|_| ProtoError::FrameTooLarge {
-        declared: usize::MAX,
-        limit: max_len,
-    })?;
-    if len > max_len {
-        return Err(ProtoError::FrameTooLarge {
-            declared: len,
-            limit: max_len,
-        });
-    }
-    let header_len = n1 + n2;
-    let end = header_len
-        .checked_add(len)
-        .ok_or(ProtoError::UnexpectedEof)?;
-    if buf.len() < end {
-        return Err(ProtoError::UnexpectedEof);
-    }
-    Ok((
-        RawEnvelope {
-            frame_type: ft,
-            payload: buf[header_len..end].to_vec(),
-        },
-        end,
-    ))
+    Ok(Some(RawEnvelope { frame_type, payload }))
 }

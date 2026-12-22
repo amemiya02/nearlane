@@ -1,0 +1,117 @@
+# `xcodegen` turns this into Nearlane.xcodeproj.
+name: Nearlane
+options:
+  bundleIdPrefix: app.nearlane
+  developmentLanguage: en
+  deploymentTarget:
+    macOS: "15.0"
+    iOS: "26.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "6"
+    GENERATE_INFOPLIST_FILE: NO
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    # Runs on this machine. Set a team to run anywhere else.
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+
+targets:
+  Nearlane-macOS:
+    type: application
+    platform: macOS
+    sources: [Shared, macOS, Assets.xcassets]
+    settings:
+      base:
+        PRODUCT_NAME: Nearlane
+        PRODUCT_BUNDLE_IDENTIFIER: app.nearlane.macos
+        INFOPLIST_FILE: macOS/Info.plist
+        ENABLE_HARDENED_RUNTIME: YES
+    dependencies:
+      - target: Share-macOS
+    postBuildScripts:
+      - name: Add the background service and the command line tool
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          cd "$SRCROOT/../.."
+          profile=$([ "$CONFIGURATION" = Release ] && echo release || echo debug)
+          for tool in nearlaned nearlane; do
+            [ -x "target/$profile/$tool" ] || { echo "error: run cargo build first: target/$profile/$tool is missing"; exit 1; }
+          done
+          # The file system does not tell Nearlane from nearlane, so the tool has a place of its own.
+          mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
+          install -m 755 "target/$profile/nearlaned" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/MacOS/nearlaned"
+          install -m 755 "target/$profile/nearlane" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/nearlane"
+          for tool in MacOS/nearlaned Helpers/nearlane; do
+            codesign --force --options runtime --sign "${EXPANDED_CODE_SIGN_IDENTITY:--}" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/$tool"
+          done
+
+  Share-macOS:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: Shared
+        includes: [Words.swift, Draft.swift, Outgoing.swift, Snapshot.swift, Transfer.swift, Theme.swift, BrandMark.swift]
+      - path: macOSShare
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.nearlane.macos.share
+        INFOPLIST_FILE: macOSShare/Info.plist
+        CODE_SIGN_ENTITLEMENTS: macOSShare/Share.entitlements
+        ENABLE_HARDENED_RUNTIME: YES
+
+  # Runs without the app, and never reaches a real service.
+  Tests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Shared
+        includes: [AppModel.swift, Engine.swift, Words.swift, Draft.swift, Outgoing.swift, Snapshot.swift, Transfer.swift, Theme.swift, BrandMark.swift]
+      - path: Tests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.nearlane.tests
+        GENERATE_INFOPLIST_FILE: YES
+    scheme:
+      testTargets: [Tests]
+
+  Nearlane-iOS:
+    type: application
+    platform: iOS
+    sources: [Shared, iOS, Assets.xcassets]
+    settings:
+      base:
+        PRODUCT_NAME: Nearlane
+        PRODUCT_BUNDLE_IDENTIFIER: app.nearlane.ios
+        INFOPLIST_FILE: iOS/Info.plist
+        CODE_SIGN_ENTITLEMENTS: iOS/Group.entitlements
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_OBJC_BRIDGING_HEADER: iOS/Bridge.h
+        HEADER_SEARCH_PATHS: "$(SRCROOT)/../../crates/nearlane-ffi/include"
+        LIBRARY_SEARCH_PATHS[sdk=iphoneos*]: "$(SRCROOT)/../../target/aarch64-apple-ios/release"
+        LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]: "$(SRCROOT)/../../target/aarch64-apple-ios-sim/release"
+        EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
+        OTHER_LDFLAGS: ["-lnearlane_ffi", "-framework", "Security", "-framework", "SystemConfiguration"]
+    dependencies:
+      - target: Share-iOS
+
+  Share-iOS:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Shared
+        includes: [Words.swift, Draft.swift, Outgoing.swift, Snapshot.swift, Transfer.swift, Theme.swift, BrandMark.swift]
+      - path: iOSShare
+      - path: iOS/Handoff.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.nearlane.ios.share
+        INFOPLIST_FILE: iOSShare/Info.plist
+        CODE_SIGN_ENTITLEMENTS: iOS/Group.entitlements
+        TARGETED_DEVICE_FAMILY: "1,2"
+        APPLICATION_EXTENSION_API_ONLY: YES

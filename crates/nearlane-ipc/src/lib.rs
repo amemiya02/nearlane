@@ -1,35 +1,31 @@
-//! Local IPC Protocol, Platform-Hardened Endpoints, and C ABI Client Library (§4.4).
+//! How apps on this computer talk to the background service, and the words they use.
 //!
-//! - Reuses `nearlane-proto` frame envelope (`type: varint | length: varint | payload: postcard`)
-//! - Supports current (`v1`) and previous (`v0`) IPC major versions via `IpcHello` negotiation
-//! - Enforces peer UID verification (`LOCAL_PEERCRED` / `SO_PEERCRED` on Unix, current-user DACL on Windows)
-//! - Exports C ABI (`nearlane_ipc.h`) so Swift, C++, and C# share a single protocol implementation
+//! One JSON request per line, one JSON reply per line, over a Unix socket or a named pipe that
+//! only the same user can use. See [`nearlane_core::Request`] and [`nearlane_core::Snapshot`].
 
-pub mod c_abi;
-pub mod client;
-pub mod endpoint;
-pub mod protocol;
-pub mod server;
+mod client;
+mod describe;
+mod endpoint;
+mod server;
+mod words;
 
-pub use client::*;
-pub use endpoint::*;
-pub use protocol::*;
-pub use server::*;
+pub use client::Client;
+pub use describe::format_bytes;
+pub use endpoint::default_endpoint;
+pub use server::Server;
+pub use words::Words;
 
-use thiserror::Error;
+/// Longer than any sensible request, short enough not to exhaust memory.
+const MAX_REQUEST_BYTES: u64 = 16 << 20;
 
-#[derive(Debug, Error)]
-pub enum IpcError {
-    #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("protocol error: {0}")]
-    Proto(#[from] nearlane_proto::ProtoError),
-    #[error("core error: {0}")]
-    Core(#[from] nearlane_core::CoreError),
-    #[error("peer authentication failed: {0}")]
-    Unauthorized(String),
-    #[error("unsupported IPC major version {0}")]
-    UnsupportedVersion(u16),
-    #[error("RPC error: {0}")]
-    Rpc(String),
+#[cfg(unix)]
+fn user_id() -> u32 {
+    // SAFETY: has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// In a folder that everybody can write to, somebody else may have been first.
+#[cfg(unix)]
+fn is_same_user(peer: &tokio::net::UnixStream) -> bool {
+    peer.peer_cred().is_ok_and(|peer| peer.uid() == user_id())
 }

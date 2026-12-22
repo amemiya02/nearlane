@@ -1,19 +1,78 @@
+using System.Globalization;
+using System.Reflection;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
+using Microsoft.Windows.AppLifecycle;
 
 namespace Nearlane.App;
 
+/// Owns everything that outlives the window.
 public partial class App : Application
 {
-    private Window? _window;
+    readonly string[] arguments;
+    readonly DispatcherQueue queue = DispatcherQueue.GetForCurrentThread();
+    readonly CancellationTokenSource quitting = new();
+    readonly Service service = new(Assembly.GetExecutingAssembly().GetName().Version!.ToString(3));
+    Notifier? notifier;
+    Tray? tray;
 
-    public App()
+    public static AppModel Model { get; private set; } = null!;
+    public static MainWindow Window { get; private set; } = null!;
+
+    public App(string[] arguments)
     {
+        this.arguments = arguments;
+        IEngine engine = service;
+#if DEBUG
+        if (Recording.Requested is { } recording) engine = recording;
+        if (Environment.GetEnvironmentVariable("NEARLANE_LANG") is { Length: > 0 } language) CultureInfo.CurrentUICulture = new(language);
+        if (Environment.GetEnvironmentVariable("NEARLANE_DARK") is not null) RequestedTheme = ApplicationTheme.Dark;
+#endif
+        Model = new(engine);
         InitializeComponent();
     }
 
-    protected override void OnLaunched(LaunchActivatedEventArgs args)
+    /// The opposite of what bindings make of a truth value.
+    public static Visibility Unless(bool value) => value ? Visibility.Collapsed : Visibility.Visible;
+
+    protected override void OnLaunched(LaunchActivatedEventArgs e)
     {
-        _window = new MainWindow();
-        _window.Activate();
+        // Closing the window only hides it.
+        DispatcherShutdownMode = DispatcherShutdownMode.OnExplicitShutdown;
+        Window = new();
+        tray = new(Quit);
+        notifier = new(queue);
+        Model.HasNews += notifier.Tell;
+        Model.HasNews += CleanOnce;
+        Model.PairingBegan += Window.FollowPairing;
+        _ = Model.Follow(quitting.Token);
+        OpenNow(arguments);
+    }
+
+    /// Takes files, folders and links from another instance, on any thread.
+    public void Open(string[] arguments) => queue.TryEnqueue(() => OpenNow(arguments));
+
+    static void OpenNow(string[] arguments)
+    {
+        if (arguments.Contains(Shell.InBackground)) return;
+        Window.BringToFront();
+        if (Model.Open([.. arguments.Where(argument => !argument.StartsWith("--"))]) is { } link) Window.OfferPairing(link);
+    }
+
+    void CleanOnce(News news)
+    {
+        Model.HasNews -= CleanOnce;
+        Pasted.Clean(Model.Transfers.Select(row => row.Value), Model.Draft);
+    }
+
+    async void Quit()
+    {
+        Window.AppWindow.Hide();
+        tray!.Dispose();
+        quitting.Cancel();
+        // The service may take a while to end. Whoever starts the app again gets a new one.
+        AppInstance.GetCurrent().UnregisterKey();
+        try { await Task.WhenAll(Task.Run(service.Stop), notifier!.Stop()); }
+        finally { Exit(); }
     }
 }

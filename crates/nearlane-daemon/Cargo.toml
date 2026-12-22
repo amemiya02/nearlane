@@ -15,18 +15,18 @@ path = "src/bin/nearlane.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-fluent-bundle.workspace = true
-hex.workspace = true
+dirs.workspace = true
 nearlane-core.workspace = true
-nearlane-discovery.workspace = true
-nearlane-identity.workspace = true
 nearlane-ipc.workspace = true
-nearlane-proto.workspace = true
+qrcode.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+whoami.workspace = true
 
 [dev-dependencies]
-nearlane-storage.workspace = true
-nearlane-transport.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true

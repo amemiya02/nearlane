@@ -1,0 +1,91 @@
+<UserControl
+    x:Class="Nearlane.App.SettingsView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:Nearlane.App">
+
+    <ScrollViewer>
+        <StackPanel MaxWidth="{StaticResource PageWidth}" Padding="{StaticResource PagePadding}" Spacing="{StaticResource SpaceInset}">
+            <TextBlock AutomationProperties.HeadingLevel="Level1" Style="{StaticResource SubtitleTextBlockStyle}" Text="{x:Bind local:Words.Settings}" />
+
+            <Grid Style="{StaticResource Card}">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBox
+                    x:Name="NameField"
+                    Grid.ColumnSpan="2"
+                    Header="{x:Bind local:Words.SettingsName}"
+                    KeyDown="SaveNameByKey"
+                    LostFocus="{x:Bind SaveName}"
+                    MaxLength="64" />
+                <StackPanel Grid.Row="1">
+                    <TextBlock Style="{StaticResource BodyTextBlockStyle}" Text="{x:Bind local:Words.SettingsFolder}" />
+                    <TextBlock
+                        IsTextSelectionEnabled="True"
+                        Style="{StaticResource Quiet}"
+                        Text="{x:Bind Model.ThisDevice.ReceiveDir, Mode=OneWay}" />
+                </StackPanel>
+                <Button
+                    Grid.Row="1"
+                    Grid.Column="1"
+                    AutomationProperties.HelpText="{x:Bind local:Words.SettingsFolder}"
+                    Click="{x:Bind ChangeFolder}"
+                    Content="{x:Bind local:Words.ActionChange}" />
+                <StackPanel Grid.Row="2">
+                    <TextBlock x:Name="LoginLabel" Style="{StaticResource BodyTextBlockStyle}" Text="{x:Bind local:Words.SettingsLogin}" />
+                    <TextBlock Style="{StaticResource Quiet}" Text="{x:Bind local:Words.SettingsLoginHint}" />
+                </StackPanel>
+                <ToggleSwitch
+                    x:Name="LoginSwitch"
+                    Grid.Row="2"
+                    Grid.Column="1"
+                    MinWidth="0"
+                    AutomationProperties.LabeledBy="{x:Bind LoginLabel}"
+                    OffContent=""
+                    OnContent=""
+                    Toggled="{x:Bind ChangeLogin}" />
+            </Grid>
+
+            <Grid Style="{StaticResource Card}">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <RadioButtons
+                    x:Name="VisibilityChoice"
+                    Header="{x:Bind local:Words.SettingsVisibility}"
+                    ItemsSource="{x:Bind Visibilities}"
+                    SelectionChanged="ChangeVisibility" />
+                <TextBlock
+                    x:Name="HiddenHint"
+                    Grid.Row="1"
+                    Style="{StaticResource Quiet}"
+                    Text="{x:Bind local:Words.VisibilityStealthHint}" />
+            </Grid>
+
+            <Grid Style="{StaticResource Card}">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <StackPanel>
+                    <TextBlock Style="{StaticResource BodyTextBlockStyle}" Text="{x:Bind local:Words.SettingsAddress}" />
+                    <TextBlock x:Name="Addresses" IsTextSelectionEnabled="True" Style="{StaticResource Quiet}" />
+                </StackPanel>
+                <StackPanel Grid.Row="1" Spacing="{StaticResource SpaceNear}">
+                    <Button x:Name="ReportButton" Click="{x:Bind ExportReport}" Content="{x:Bind local:Words.SettingsReport}" />
+                    <TextBlock Style="{StaticResource Quiet}" Text="{x:Bind local:Words.SettingsReportHint}" />
+                </StackPanel>
+            </Grid>
+
+            <TextBlock Style="{StaticResource Quiet}" Text="{x:Bind local:Words.SettingsVersion(Model.Version), Mode=OneWay}" />
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

@@ -7,68 +7,95 @@ on:
   schedule:
     - cron: '0 3 * * *'
 
+permissions:
+  contents: read
+
 jobs:
-  rust-core-and-gates:
+  checks:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: i18n parity, subset & export drift gate
-        run: cargo xtask i18n check && cargo xtask i18n pseudo
-      - name: Full workspace test & egress-audit gates
-        run: cargo test --workspace
-      - name: Build release core binaries & libraries
-        run: cargo build --release -p nearlane-daemon -p nearlane-ipc -p nearlane-ffi -p nearlane-thumb
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Words are complete, used and exported
+        run: cargo xtask i18n check
+      - name: Fuzz target compiles
+        run: cargo check --manifest-path tests/fuzz/Cargo.toml
+      - name: No HTTP client, no unknown source or license
+        uses: EmbarkStudios/cargo-deny-action@v2
 
-  linux-gtk:
+  core:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-26]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace
+
+  linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install GTK4 & Libadwaita dev packages
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev pkg-config
-      - name: Build native Linux GTK4/Libadwaita client
-        run: cargo build --release --manifest-path platforms/linux/Cargo.toml
+        with:
+          components: rustfmt, clippy
+      - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev pkg-config
+      - run: cargo fmt --manifest-path platforms/linux/Cargo.toml --check
+      - run: cargo clippy --manifest-path platforms/linux/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path platforms/linux/Cargo.toml
 
-  windows-core-and-native:
+  windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.x'
-      - name: Build Rust daemon, CLI, thumb & C ABI DLL
-        run: cargo build --release -p nearlane-daemon -p nearlane-ipc -p nearlane-thumb
-      - name: Build C++23 Agent & IExplorerCommand Shell Extension
+          global-json-file: platforms/windows/global.json
+      - run: python tests/ui-states/make.py
+      - run: dotnet test platforms/windows/Nearlane.Tests
+      - run: dotnet publish platforms/windows/Nearlane.App/Nearlane.App.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained true -o build/win-app
+      - run: cargo build -p nearlane-daemon
+      - name: The published app opens and starts its service
+        shell: pwsh
         run: |
-          cmake -S platforms/windows/Nearlane.Agent -B build/win-agent -A x64
-          cmake --build build/win-agent --config Release
-          cmake -S platforms/windows/Nearlane.ShellExt -B build/win-shellext -A x64
-          cmake --build build/win-shellext --config Release
-      - name: Build self-contained WinUI 3 desktop app (Nearlane.exe)
-        run: dotnet publish platforms/windows/Nearlane.App/Nearlane.App.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained true -o build/win-app
+          Copy-Item target/debug/nearlaned.exe build/win-app
+          $app = Start-Process build/win-app/Nearlane.exe -PassThru
+          Start-Sleep 20
+          if ($app.HasExited) { throw "Nearlane ended with code $($app.ExitCode)" }
+          target/debug/nearlane.exe status
 
-  macos-app:
-    runs-on: macos-15
+  apple:
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install XcodeGen
-        run: brew install xcodegen
-      - name: Build Rust C ABI & run tests on macOS APFS
+        with:
+          targets: aarch64-apple-ios-sim
+      - run: brew install xcodegen
+      - name: Tests of what both apps share
         run: |
-          cargo build -p nearlane-ipc -p nearlane-daemon -p nearlane-thumb
-          cargo test --workspace
-      - name: Build macOS native app, Drop Dock agent, and Share Extension
+          python3 tests/ui-states/make.py
+          cd platforms/apple && xcodegen generate
+          xcodebuild -project Nearlane.xcodeproj -scheme Tests -destination 'platform=macOS' test
+      - name: macOS app with its service
         run: |
-          cd platforms/macos
-          xcodegen generate
-          xcodebuild -project Nearlane.xcodeproj -scheme NearlaneApp -configuration Debug -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build
+          cargo build -p nearlane-daemon
+          cd platforms/apple
+          xcodebuild -project Nearlane.xcodeproj -scheme Nearlane-macOS -configuration Debug -destination 'platform=macOS' build
+      - name: iOS app with its engine
+        run: |
+          cargo build --release --target aarch64-apple-ios-sim -p nearlane-ffi
+          cd platforms/apple
+          xcodebuild -project Nearlane.xcodeproj -scheme Nearlane-iOS -configuration Debug -destination 'generic/platform=iOS Simulator' build
 
-  android-app:
+  android:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -76,9 +103,12 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          gradle-version: '8.14'
-      - name: Compile Android Jetpack Compose client (Release)
+          targets: aarch64-linux-android
+      - run: platforms/android/engine.sh
+      - run: python3 tests/ui-states/make.py
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build, test and lint
         working-directory: platforms/android
-        run: gradle assembleRelease
+        run: ./gradlew testDebugUnitTest lintDebug assembleRelease

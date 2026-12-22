@@ -1,19 +1,21 @@
-//! Nearlane Storage Engine & Security Hardening (§6.1–6.7).
+//! Receiving files safely.
 //!
-//! Guarantees two distinct properties (§1.1 #4):
-//! - **Atomicity** (all platforms, all faults): files appear at final paths only after complete
-//!   receipt and BLAKE3 verification; writes never escape the destination root.
-//! - **Power-loss Durability** (native filesystems): before `SessionCommitAck` is sent, all data
-//!   is flushed to storage media (`syncfs` / `fsync` + `F_FULLFSYNC` / `FlushFileBuffers`),
-//!   journal transitions to `SYNCED`, top-level entries are atomically renamed with `RENAME_EXCL` /
-//!   `RENAME_NOREPLACE`, and crash recovery finishes any interrupted commit.
+//! - **Atomic**: a file appears in the receive folder only once it is complete and verified, and
+//!   nothing is ever overwritten or written outside that folder.
+//! - **Durable**: once a transfer is acknowledged, it survives power loss.
 
-pub mod path_rules;
-pub mod quarantine;
-pub mod safe_io;
-pub mod session;
+mod path_rules;
+mod quarantine;
+mod safe_io;
+mod session;
 
-pub use path_rules::*;
-pub use quarantine::*;
-pub use safe_io::*;
-pub use session::*;
+pub use path_rules::{
+    PathRuleError, STAGING_DIR_PREFIX, canonical_collision_key, increment_conflict_name, is_executable_filename,
+    portable_name, validate_rel_path,
+};
+pub use quarantine::MetadataPolicy;
+pub use safe_io::read_exact_at;
+pub use session::{
+    Announced, CommitReport, DEFAULT_SPACE_RESERVE_BYTES, ManifestBuilder, Opened, Progress, ReceiveOptions, Recovered,
+    RecoveryReport, StagingSession, StorageError, discard_staged, recover_staging_dirs,
+};

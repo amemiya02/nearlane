@@ -1,0 +1,6 @@
+.gradle/
+.kotlin/
+build/
+local.properties
+# The engine, built by cargo.
+app/src/main/jniLibs/

@@ -1,106 +1,181 @@
-# Nearlane 共享本地化文案 — 简体中文 (zh-Hans)
-# 仅使用 Fluent 受限子集：具名占位符与单数字复数选择器。
+# Nearlane 显示的全部中文文案。规范见 i18n/STYLE.md。
+# 由 `cargo xtask i18n export` 生成各平台的代码。
 
 app-name = Nearlane
-app-tagline = 零账号、离线近场直连的文件流转工具
 
-# 信任模态与可见性
-mode-fleet = 自有设备
-mode-guest = 访客
-mode-webportal = 访客网页
-visibility-everyone = 所有人可见
-visibility-fleet-only = 仅自有设备可见
-visibility-stealth = 隐身
+# 操作
+action-accept = 接受
+action-back = 返回
+action-cancel = 取消
+action-change = 更改…
+action-clear-finished = 清除已结束的记录
+action-close = 关闭
+action-copy = 拷贝
+action-copied = 已拷贝
+action-decline = 拒绝
+action-dismiss = 移除记录
+action-done = 完成
+action-open = 打开
+action-quit = 退出 Nearlane
+action-remove = 移除
+action-retry = 重试
+action-send = 发送
+action-settings = 设置
+action-share = 共享
+action-show-in-folder = 在文件夹中显示
+action-show-received = 显示收到的文件
 
-# 设备状态
+# 设备
+devices = 设备
+devices-mine = 我的设备
+devices-mine-none = 配对你的其他设备，互传文件无需确认。
+devices-nearby = 附近
+devices-nearby-none = 正在查找设备…
+devices-nearby-hint = 请在同一网络中的另一台设备上打开 Nearlane。
 device-online = 在线
-device-offline-staged = 离线暂存
-device-ios-open-required = 需打开 Nearlane 接收
-device-key-hardware = 硬件密钥保护
-device-key-software-warning = 软件密钥回退（当前无硬件密钥库）
+device-offline = 离线
+device-offline-hint = { $name } 上线后会自动发送。
+device-pair = 配对…
+device-remove = 移除…
+device-remove-title = 移除 { $name }？
+device-remove-body = 它再向你的任何设备发送内容时，都需要先征得同意。
+
+# 撰写
+compose-to = 发送给 { $name }
+compose-choose = 选择接收设备
+compose-choose-hint = 选中一台设备，然后拖入文件或输入消息。
+compose-drop = 将文件或文件夹拖到这里
+compose-drop-on = 松开即可发送给 { $name }
+compose-add-files = 文件
+compose-add-folder = 文件夹
+compose-add-photos = 照片
+compose-paste = 粘贴
+compose-message = 输入消息
+compose-remove = 移除 { $name }
+
+# 传输
+activity = 传输记录
+activity-none = 还没有收发过内容
+activity-none-hint = 文件和消息会显示在这里。
+items = { $count } 个项目
+items-more = { $name } 和另外 { $count } 个项目
+transfer-message = 消息
+transfer-from = 来自 { $name }
+transfer-to = 发送给 { $name }
+transfer-progress = { $done } / { $total }
+transfer-rate = { $size }/秒
+transfer-seconds-left = 剩余 { $count } 秒
+transfer-minutes-left = 剩余 { $count } 分钟
+transfer-hours-left = 剩余 { $count } 小时
+transfer-skipped = { $count } 个项目无法读取，未发送
+transfer-rejected = { $count } 个项目无法保存
+transfer-compare = 对方设备应显示 { $code }
 
 # 传输状态
-transfer-status-offered = 等待接收确认
-transfer-status-transferring = 传输中
-transfer-status-verifying = 完整性校验中
-transfer-status-syncing = 正在同步落盘
-transfer-status-completed = 已完成
-transfer-status-paused = 已暂停，可续传
-transfer-status-queued = 已进入离线队列
-transfer-status-cancelled = 已取消
-transfer-status-failed = 传输失败
-transfer-progress-summary = { $count ->
-    [one] 正在向 { $peer } 发送 { $count } 个项目（{ $bytes }）
-   *[other] 正在向 { $peer } 发送 { $count } 个项目（{ $bytes }）
-}
-transfer-receive-summary = { $count ->
-    [one] 正在接收来自 { $peer } 的 { $count } 个项目（{ $bytes }）
-   *[other] 正在接收来自 { $peer } 的 { $count } 个项目（{ $bytes }）
-}
-transfer-completed-report = { $committed ->
-    [one] 已保存 { $committed } 项（拒收 { $rejected } 项，跳过 { $skipped } 项）
-   *[other] 已保存 { $committed } 项（拒收 { $rejected } 项，跳过 { $skipped } 项）
-}
+status-queued = 等待设备上线
+status-connecting = 正在连接…
+status-waiting = 等待对方接受
+status-sending = 正在发送
+status-receiving = 正在接收
+status-finishing = 正在保存…
+status-sent = 已发送
+status-received = 已收到
+status-failed = 未完成
+status-cancelled = 已取消
 
-# 访客通知与比对码
-guest-offer-title = 来自 { $peer } 的传入传输
-guest-offer-body = { $count ->
-    [one] { $count } 个项目，共 { $bytes }。比对码：{ $code }
-   *[other] { $count } 个项目，共 { $bytes }。比对码：{ $code }
-}
-guest-verify-warning = 如不核对 6 位比对码，将无法防范局域网内的主动中间人攻击。
-guest-executable-warning = 该文件为可执行类型（{ $ext }），落盘后将始终保留隔离标记。
-guest-accept = 接受
-guest-decline = 拒绝
-guest-block = 屏蔽设备
+# 需要用户决定
+approval-files = { $name } 想发送 { $count } 个项目
+approval-text = { $name } 想发送一条消息
+approval-pairing = { $name } 想与本机配对
+approval-pairing-body = 配对后，设备之间互传文件无需确认。请只接受你自己的设备。
+approval-code = 验证码
+approval-code-hint = 两台设备显示的验证码必须一致。如果不同，说明有人在中间拦截。
+approval-no-code = 对方设备的 Nearlane 版本较旧，没有可核对的验证码，无法排除有人在中间。
+approval-programs = 其中包含可执行程序。请仅在信任对方时接受。
+approval-decline-block = 拒绝并屏蔽
 
-# 配对与自有设备名册
-pair-title = 配对新设备
-pair-qr-hint = 请在 { $seconds } 秒内使用另一台 Nearlane 设备扫描此二维码。
-pair-sas-hint = 请在两台设备上确认 6 位比对码一致：{ $code }
-pair-window-expired = 配对窗口已超时，请重新打开配对界面。
-pair-window-locked = 失败次数过多，配对入口已自动关闭。
-fleet-member-added-title = 自有设备新增成员
-fleet-member-added-body = { $device } 已由 { $introducer } 引入自有设备名册。
-fleet-member-revoked-title = 已移除自有设备
-fleet-member-revoked-body = { $device } 已被吊销，无法再免确认连接。
+# 通知
+notify-received = 收到 { $name } 发来的 { $count } 个项目
+notify-message = { $name } 发来一条消息
+notify-ready = 可以接收文件
+notify-channel-requests = 接收请求
+notify-channel-transfers = 传输进度
 
-# 存储与错误代码
-err-insufficient-space = 目标卷剩余空间不足（还缺少 { $missing }）。
-err-file-too-large = 存在超过目标文件系统单文件大小上限的文件。
-err-declined = 对方拒绝了本次传输。
-err-busy = 接收方正忙或触发限流，请稍后重试。
-err-protocol-version = 协议版本不兼容，请升级 { $side } 的 Nearlane。
-err-unauthorized = 无法验证对方设备身份。
-err-quota-exceeded = 传输超出安全配额，已终止会话。
-err-storage-io = 目标卷写入或同步失败。
-err-path-rejected = 文件路径不符合安全规则，已拒收。
-err-source-changed = 离线队列中的源文件在投递前已变更或消失：{ $name }
-err-db-newer-version = 状态数据库由更高版本的 Nearlane 创建，当前版本无法打开。
-storage-non-native-warning = 该目标位置不支持原子提交与掉电持久性保证。
+# 配对
+pair-title = 配对设备
+pair-intro = 配对后互传文件无需确认；对方不在线时，会在上线后自动发送。
+pair-show = 出示二维码
+pair-show-hint = 用另一台设备上的 Nearlane 扫描。
+pair-expired = 二维码已失效。
+pair-renew = 重新生成
+pair-copy-link = 拷贝链接
+pair-enter = 输入链接
+pair-enter-hint = 粘贴另一台设备上的配对链接，或输入它的地址。
+pair-enter-field = 链接或地址
+pair-scan = 扫描二维码
+pair-scan-hint = 将相机对准另一台设备上的二维码。
+pair-camera-denied = Nearlane 无法使用相机。请在「设置」中允许，或改为粘贴链接。
+pair-start = 配对
+pair-compare = { $name } 显示的验证码相同吗？
+pair-compare-match = 验证码一致
+pair-compare-differ = 不一致
+pair-connecting = 正在连接…
+pair-waiting = 请在 { $name } 上确认
+pair-done = { $name } 已成为你的设备。
 
-# 链路诊断
-doctor-title = 链路诊断
-doctor-path-active = 活跃链路：{ $iface }（{ $kind }），速率 { $rate }
-doctor-no-peers = 本地网卡上暂未发现附近设备。
-doctor-issue-ap-isolation = 当前网络可能开启了设备间隔离（如访客 Wi-Fi）。
-doctor-issue-firewall = 本地防火墙可能拦截了 UDP 端口 { $port } 或 mDNS（UDP 5353）。
-doctor-issue-vpn = 已启用的 VPN 网卡可能接管了局域网路由。
-doctor-issue-local-network-permission = 尚未向 Nearlane 授予本地网络权限。
-doctor-action-open-permission = 打开本地网络权限设置
+# 设置
+settings = 设置
+settings-name = 名称
+settings-name-hint = 其他设备看到的本机名称。
+settings-folder = 收到的文件保存到
+settings-visibility = 谁可以发现本机
+visibility-everyone = 附近所有人
+visibility-fleet-only = 仅我的设备
+visibility-stealth = 任何人都不能
+visibility-stealth-hint = 你仍然可以向他人发送。
+settings-login = 登录时打开
+settings-login-hint = 让本机随时可以接收。
+settings-background = 关闭后继续接收
+settings-background-hint = 本机可以接收时会显示一条通知。
+settings-address = 地址
+settings-report = 导出诊断报告…
+settings-report-hint = 用于反馈问题，不包含名称、内容和地址。
+settings-report-saved = 诊断报告已保存
+settings-version = 版本 { $version }
 
-# 访客网页与 Phase 4 提示
-webportal-security-banner = 访客网页模式，安全级别较低（仅防被动嗅探，不防主动攻击者）。
-webportal-expires = 一次性链接将在 { $minutes } 分钟后或完成一次传输后失效。
-localsend-guest-notice = LocalSend v2.1 兼容模式仅按访客规则处理传入文件。
+# 妨碍设备互相发现的问题
+problem-network = 没有网络。请与其他设备连接到同一 Wi-Fi 或有线网络。
+problem-vpn = VPN 已开启，可能无法发现附近的设备。
+problem-engine = Nearlane 的后台服务已停止。
+problem-engine-restart = 重新启动
 
-# 通用操作与无障碍标签
-action-send = 发送
-action-cancel = 取消
-action-retry = 重试
-action-open-folder = 在文件夹中显示
-action-export-diag = 导出诊断包
-action-check-updates = 检查更新
-action-open-nearlane = 请打开 Nearlane 继续传输
-a11y-drop-dock = Nearlane 悬浮舱
-a11y-peer-card = 目标设备 { $peer }，状态 { $status }
+# 从其他 App 共享
+share-title = 用 Nearlane 发送
+share-open = 请打开 Nearlane 发送。
+
+# 失败原因，与引擎的错误代码一一对应。
+error-invalid-request = 此处无法执行该操作。
+error-not-found = 该设备已不在附近。
+error-not-running = Nearlane 未在后台运行。
+error-newer-data = 数据由更新的版本写入，请更新 Nearlane。
+error-already-running = Nearlane 已在运行。
+error-not-permitted = Nearlane 无法访问本地网络，请在「设置」中允许。
+error-discovery-failed = 无法查找附近的设备，请改为输入地址。
+error-unreachable = 设备没有响应，可能处于睡眠状态或被防火墙阻挡。
+error-connection-lost = 连接已中断。
+error-timed-out = 对方设备停止响应。
+error-identity-mismatch = 该地址上的设备并非预期的设备。
+error-version-mismatch = 版本不兼容，请在两台设备上更新 Nearlane。
+error-declined = 对方已拒绝。
+error-busy = 对方设备正忙。
+error-blocked = 对方设备不接受来自本机的内容。
+error-cancelled-by-peer = 对方已停止传输。
+error-insufficient-space = 接收设备的空间不足。
+error-file-too-large = 有文件超出接收磁盘支持的大小。
+error-storage-failed = 无法保存文件。
+error-source-changed = 有文件在发送过程中被修改。
+error-source-unreadable = 有文件无法读取，可能已被移动或删除。
+error-nothing-to-send = 没有可发送的内容。
+error-text-too-long = 消息过长，请改为以文件发送。
+error-pairing-expired = 未在时限内确认。
+error-internal = 发生意外错误。

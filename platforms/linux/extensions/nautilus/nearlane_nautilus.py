@@ -1,26 +1,23 @@
-"""Nautilus File Manager Extension for Nearlane Native Linux Packages (§4.1, §7.2)."""
-import subprocess
-from urllib.parse import unquote, urlparse
-from gi.repository import GObject, Nautilus
+"""Adds "Send with Nearlane" to the menu of files and folders."""
+
+from gi.repository import GLib, GObject, Nautilus
+
+try:
+    from gi.repository.GioUnix import DesktopAppInfo
+except ImportError:  # Before GLib 2.80
+    from gi.repository.Gio import DesktopAppInfo
+
+# As `share-title` in i18n/shared.
+CHINESE = any(name.startswith("zh") for name in GLib.get_language_names())
+LABEL = "用 Nearlane 发送" if CHINESE else "Send with Nearlane"
 
 
 class NearlaneMenuProvider(GObject.GObject, Nautilus.MenuProvider):
     def get_file_items(self, files):
-        paths = []
-        for f in files:
-            uri = f.get_uri()
-            if uri.startswith("file://"):
-                paths.append(unquote(urlparse(uri).path))
-        if not paths:
+        uris = [file.get_uri() for file in files if file.get_uri_scheme() == "file"]
+        app = DesktopAppInfo.new("app.nearlane.Nearlane.desktop")
+        if not uris or app is None:
             return []
-
-        item = Nautilus.MenuItem(
-            name="Nearlane::Send",
-            label="Send with Nearlane / 使用 Nearlane 发送",
-            tip="Send selected files via Nearlane",
-        )
-        item.connect("activate", self._on_send, paths)
+        item = Nautilus.MenuItem(name="Nearlane::Send", label=LABEL)
+        item.connect("activate", lambda _: app.launch_uris(uris, None))
         return [item]
-
-    def _on_send(self, _menu, paths):
-        subprocess.Popen(["nearlane-linux", "--send", *paths])

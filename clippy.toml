@@ -1,0 +1,7 @@
+disallowed-methods = [
+    { path = "quinn::Endpoint::connect", reason = "Nearlane must never leave the local network: use nearlane_transport::Endpoint::connect, which checks the address" },
+    { path = "quinn::Endpoint::connect_with", reason = "Nearlane must never leave the local network: use nearlane_transport::Endpoint::connect, which checks the address" },
+    { path = "tokio::net::TcpStream::connect", reason = "Devices only talk QUIC, through nearlane_transport" },
+    { path = "std::net::TcpStream::connect", reason = "Devices only talk QUIC, through nearlane_transport" },
+    { path = "tokio::net::lookup_host", reason = "Addresses come from the local network, never from DNS" },
+]

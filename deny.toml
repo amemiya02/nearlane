@@ -1,8 +1,7 @@
-# cargo-deny configuration implementing Nearlane §8.1 (#4 Egress Audit) & §10.3 (Supply Chain)
+# Checked by cargo-deny in CI.
 
 [advisories]
 version = 2
-db-path = "~/.cargo/advisory-db"
 yanked = "warn"
 
 [licenses]
@@ -24,24 +23,18 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "allow"
+# Nearlane never uses the internet. clippy.toml covers connections made without a library.
 deny = [
-    # Zero public internet invariant (§1.1 #1 & §8.1 #4):
-    # General HTTP client libraries are strictly banned from the workspace.
-    # Public network access is strictly isolated to `nearlane-updater`.
-    { name = "reqwest", reason = "HTTP clients are banned outside nearlane-updater (zero public egress invariant)" },
-    { name = "ureq", reason = "HTTP clients are banned outside nearlane-updater (zero public egress invariant)" },
-    { name = "surf", reason = "HTTP clients are banned outside nearlane-updater (zero public egress invariant)" },
-    { name = "isahc", reason = "HTTP clients are banned outside nearlane-updater (zero public egress invariant)" },
-    { name = "awc", reason = "HTTP clients are banned outside nearlane-updater (zero public egress invariant)" },
-    { name = "curl", reason = "HTTP clients are banned outside nearlane-updater (zero public egress invariant)" },
-    { name = "curl-sys", reason = "HTTP clients are banned outside nearlane-updater (zero public egress invariant)" },
-    { name = "hyper-tls", reason = "External TLS HTTP clients are banned outside nearlane-updater" },
-    { name = "hyper-rustls", reason = "External TLS HTTP clients are banned outside nearlane-updater" },
-    { name = "native-tls", reason = "Use rustls + aws-lc-rs exclusively" },
-    { name = "openssl-sys", reason = "Use aws-lc-rs exclusively" },
+    { name = "reqwest", reason = "Nearlane has no use for HTTP" },
+    { name = "hyper", reason = "Nearlane has no use for HTTP" },
+    { name = "ureq", reason = "Nearlane has no use for HTTP" },
+    { name = "isahc", reason = "Nearlane has no use for HTTP" },
+    { name = "curl", reason = "Nearlane has no use for HTTP" },
+    { name = "hickory-resolver", reason = "Nearlane never asks DNS servers" },
+    { name = "native-tls", reason = "TLS is rustls with aws-lc-rs" },
+    { name = "openssl-sys", reason = "TLS is rustls with aws-lc-rs" },
 ]
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-registry = ["https://github.com/rust-lang/crates.io-index"]
