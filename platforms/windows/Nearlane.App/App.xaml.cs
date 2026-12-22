@@ -35,6 +35,9 @@ public partial class App : Application
     /// The opposite of what bindings make of a truth value.
     public static Visibility Unless(bool value) => value ? Visibility.Collapsed : Visibility.Visible;
 
+    /// Functions in bindings must not return a truth value for this: the XAML compiler then makes code that does not compile.
+    public static Visibility IfSet(object? value) => Unless(value is null);
+
     protected override void OnLaunched(LaunchActivatedEventArgs e)
     {
         // Closing the window only hides it.

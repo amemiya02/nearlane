@@ -7,11 +7,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use p256::ecdsa::signature::{Signer as _, Verifier as _};
-use p256::ecdsa::{DerSignature, SigningKey, VerifyingKey};
-use p256::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey};
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{
+    ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _, UnparsedPublicKey,
+};
 use parking_lot::Mutex;
-use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -140,9 +140,15 @@ pub enum IdentityError {
     Roster(String),
 }
 
+/// What comes before the point (0x04, x, y) in the SubjectPublicKeyInfo of every P-256 key.
+const SPKI_PREFIX: [u8; 26] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce,
+    0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+];
+
 /// An ECDSA P-256 key pair that identifies a device.
 pub struct DeviceKey {
-    signing_key: SigningKey,
+    key: EcdsaKeyPair,
     spki_der: Vec<u8>,
     spki_hash: SpkiHash,
 }
@@ -156,22 +162,22 @@ impl fmt::Debug for DeviceKey {
 impl DeviceKey {
     /// A fresh key that exists only in memory.
     pub fn generate() -> Self {
-        Self::from_signing_key(SigningKey::random(&mut OsRng))
+        let key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING);
+        Self::from_key_pair(key.expect("only fails without memory"))
     }
 
-    fn from_signing_key(signing_key: SigningKey) -> Self {
-        let public = signing_key.verifying_key().to_public_key_der();
-        let spki_der = public.expect("a P-256 public key always encodes").into_vec();
+    fn from_key_pair(key: EcdsaKeyPair) -> Self {
+        let spki_der = [&SPKI_PREFIX, key.public_key().as_ref()].concat();
         let spki_hash = SpkiHash::from_spki_der(&spki_der);
-        Self { signing_key, spki_der, spki_hash }
+        Self { key, spki_der, spki_hash }
     }
 
     /// Load the key stored at `path`, creating it on first use. Only this user can read the file.
     pub fn load_or_create(path: &Path) -> Result<Self, IdentityError> {
         match fs::read(path) {
             Ok(der) => {
-                let key = SigningKey::from_pkcs8_der(&Zeroizing::new(der));
-                return Ok(Self::from_signing_key(key.map_err(|e| IdentityError::Encoding(e.to_string()))?));
+                let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &Zeroizing::new(der));
+                return Ok(Self::from_key_pair(key.map_err(|e| IdentityError::Encoding(e.to_string()))?));
             }
             // Any other failure must not silently replace the device's identity.
             Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
@@ -191,8 +197,8 @@ impl DeviceKey {
     }
 
     pub(crate) fn to_pkcs8_der(&self) -> Result<Zeroizing<Vec<u8>>, IdentityError> {
-        let der = self.signing_key.to_pkcs8_der().map_err(|e| IdentityError::Encoding(e.to_string()))?;
-        Ok(Zeroizing::new(der.as_bytes().to_vec()))
+        let der = self.key.to_pkcs8v1().map_err(|e| IdentityError::Encoding(e.to_string()))?;
+        Ok(Zeroizing::new(der.as_ref().to_vec()))
     }
 
     /// The public key, as SubjectPublicKeyInfo DER.
@@ -210,8 +216,8 @@ impl DeviceKey {
 
     /// Sign with ECDSA over SHA-256, as ASN.1 DER.
     pub fn sign(&self, message: &[u8]) -> Vec<u8> {
-        let signature: DerSignature = self.signing_key.sign(message);
-        signature.as_bytes().to_vec()
+        let signature = self.key.sign(&SystemRandom::new(), message);
+        signature.expect("only fails without memory").as_ref().to_vec()
     }
 }
 
@@ -226,9 +232,12 @@ fn create_private(path: &Path) -> io::Result<File> {
 
 /// Verify an ASN.1 DER signature made by [`DeviceKey::sign`].
 pub fn verify_signature(spki_der: &[u8], message: &[u8], signature: &[u8]) -> Result<(), IdentityError> {
-    let key = VerifyingKey::from_public_key_der(spki_der).map_err(|e| IdentityError::Encoding(e.to_string()))?;
-    let signature = DerSignature::try_from(signature).map_err(|_| IdentityError::InvalidSignature)?;
-    key.verify(message, &signature).map_err(|_| IdentityError::InvalidSignature)
+    // Only the one form that devices use, because its hash is what identifies them.
+    let point = spki_der.strip_prefix(&SPKI_PREFIX).filter(|point| point.len() == 65 && point[0] == 4);
+    let point = point.ok_or_else(|| IdentityError::Encoding("not a P-256 public key".into()))?;
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, point)
+        .verify(message, signature)
+        .map_err(|_| IdentityError::InvalidSignature)
 }
 
 /// The key shown to strangers. It changes daily and is unrelated to the device's real identity, so
@@ -286,5 +295,41 @@ mod tests {
         verify_signature(key.spki_der(), b"message", &signature).unwrap();
         assert!(verify_signature(key.spki_der(), b"massage", &signature).is_err());
         assert!(verify_signature(other.spki_der(), b"message", &signature).is_err());
+        for other_form in [&key.spki_der()[26..], &key.spki_der()[..90], &[key.spki_der(), &[0]].concat()] {
+            assert!(matches!(verify_signature(other_form, b"message", &signature), Err(IdentityError::Encoding(_))));
+        }
+    }
+
+    /// Made for this test with the library that versions up to 0.1.4 used. If this fails, an update
+    /// would turn devices into strangers.
+    #[test]
+    fn keys_of_older_versions_stay_the_same() {
+        let bytes = |hex: &str| hex::decode(hex).unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("identity.key");
+        fs::write(
+            &path,
+            bytes(
+                "308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b020101042009416480e2008b783df61d17\
+             04181b33937162030e4d70aefdd275ea1c3c4f9ba1440342000418fdec52a7ab4549f8691269c9e0460c6721df78ccc7\
+             98ba03f66bde94124367d843149152c6730360c63daee3ee6a8a79e1309b2f5fe2371e4c9dc70b1fe6ad",
+            ),
+        )
+        .unwrap();
+        let key = DeviceKey::load_or_create(&path).unwrap();
+        let spki = bytes(
+            "3059301306072a8648ce3d020106082a8648ce3d0301070342000418fdec52a7ab4549f8691269c9e0460c6721df78cc\
+             c798ba03f66bde94124367d843149152c6730360c63daee3ee6a8a79e1309b2f5fe2371e4c9dc70b1fe6ad",
+        );
+        assert_eq!(key.spki_der(), spki);
+        assert_eq!(key.spki_hash().to_hex(), "b957ce345f542c633ba596d5be55c605090937b667e2d2018b713f3110fe9b50");
+        let signature = bytes(
+            "304502202c14d50e7a8b9f090e4c820b427a82fc7a7e51129edade00fdc3a3a78bec74b402210092f75aa8f1b4fe0454\
+             e6bd7e0f3f5544e7a3b802d8152096fd1364b2934b5a17",
+        );
+        verify_signature(&spki, b"message", &signature).unwrap();
+        // What this version writes reads the same.
+        let again = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &key.to_pkcs8_der().unwrap()).unwrap();
+        assert_eq!(DeviceKey::from_key_pair(again).spki_hash(), key.spki_hash());
     }
 }

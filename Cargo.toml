@@ -40,8 +40,8 @@ base64 = "0.22"
 hex = "0.4"
 
 # Crypto & TLS
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
 blake3 = "1.8"
-p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
 rand = "0.8"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "x509-parser"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }

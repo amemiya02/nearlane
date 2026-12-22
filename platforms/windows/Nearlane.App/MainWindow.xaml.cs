@@ -69,7 +69,7 @@ public sealed partial class MainWindow : Window
     public static bool IsSet(Problem? problem) => problem is not null;
     public static InfoBarSeverity SeverityOf(Problem? problem) => problem?.IsSerious == true ? InfoBarSeverity.Error : InfoBarSeverity.Warning;
 
-    public static bool CanFix(Problem? problem) => problem is { Fix: not Fix.None };
+    public static Visibility CanFix(Problem? problem) => App.Unless(problem is not { Fix: not Fix.None });
     public static string FixOf(Problem? problem) => problem?.Fix == Fix.Restart ? Words.ProblemEngineRestart : Words.ActionSettings;
 
     void FixProblem()

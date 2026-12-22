@@ -167,7 +167,7 @@
                     IsOpen="{x:Bind local:PairingDialog.IsSet(Model.Failure), Mode=OneWay}"
                     Message="{x:Bind Model.Failure, Mode=OneWay}"
                     Severity="Error"
-                    Visibility="{x:Bind local:PairingDialog.IsSet(Model.Failure), Mode=OneWay}" />
+                    Visibility="{x:Bind local:App.IfSet(Model.Failure), Mode=OneWay}" />
                 <!-- One list that scrolls as a whole. Only its visible rows exist. -->
                 <ListView
                     x:Name="Activity"
@@ -194,7 +194,7 @@
                                 IsOpen="{x:Bind local:MainWindow.IsSet(Model.Problem), Mode=OneWay}"
                                 Message="{x:Bind Model.Problem.Text, Mode=OneWay}"
                                 Severity="{x:Bind local:MainWindow.SeverityOf(Model.Problem), Mode=OneWay}"
-                                Visibility="{x:Bind local:MainWindow.IsSet(Model.Problem), Mode=OneWay}">
+                                Visibility="{x:Bind local:App.IfSet(Model.Problem), Mode=OneWay}">
                                 <InfoBar.ActionButton>
                                     <Button
                                         Click="{x:Bind FixProblem}"
