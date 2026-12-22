@@ -145,11 +145,15 @@ jobs:
 
   apple:
     runs-on: macos-26
+    env:
+      # As in platforms/apple/project.yml. Without them, C code is built for the system of the runner.
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      IPHONEOS_DEPLOYMENT_TARGET: '26.0'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-ios-sim
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim
       - run: brew install xcodegen
       - name: Tests of what both apps share
         run: |
@@ -166,6 +170,14 @@ jobs:
           cargo build --release --target aarch64-apple-ios-sim -p nearlane-ffi
           cd platforms/apple
           xcodebuild -project Nearlane.xcodeproj -scheme Nearlane-iOS -configuration Debug -destination 'generic/platform=iOS Simulator' build
+      - name: iOS app for real devices
+        run: |
+          cargo build --release --locked --target aarch64-apple-ios -p nearlane-ffi
+          cd platforms/apple
+          xcodebuild -project Nearlane.xcodeproj -scheme Nearlane-iOS -configuration Release -destination generic/platform=iOS -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+          app=build/Build/Products/Release-iphoneos/Nearlane.app
+          libraries=$(otool -L "$app/Nearlane")
+          if grep nearlane_ffi <<< "$libraries"; then echo "::error::The app looks for its engine outside of itself"; exit 1; fi
 
   android:
     runs-on: ubuntu-latest

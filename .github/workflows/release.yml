@@ -97,6 +97,10 @@ jobs:
   apple:
     needs: version
     runs-on: macos-26
+    env:
+      # As in platforms/apple/project.yml. Without them, C code is built for the system of the runner.
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      IPHONEOS_DEPLOYMENT_TARGET: '26.0'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -106,7 +110,8 @@ jobs:
           targets: aarch64-apple-ios
       - run: brew install xcodegen
       - run: cargo build --release --locked -p nearlane-daemon
-      - run: cargo build --release --locked --target aarch64-apple-ios -p nearlane-ffi
+      # Only the static library: up to v0.2.0, Xcode prefers a dynamic one, which would be missing on an iPhone.
+      - run: cargo rustc --release --locked --target aarch64-apple-ios -p nearlane-ffi --crate-type staticlib
       - name: Build, package and upload
         working-directory: platforms/apple
         run: |
@@ -117,7 +122,10 @@ jobs:
           hdiutil create -volname Nearlane -srcfolder dmg -format UDZO "Nearlane-${TAG#v}-macos-arm64.dmg"
           # Not signed: people sign it on their own to install it.
           build Nearlane-iOS iOS CODE_SIGNING_ALLOWED=NO
-          mkdir Payload && cp -R build/Build/Products/Release-iphoneos/Nearlane.app Payload/
+          app=build/Build/Products/Release-iphoneos/Nearlane.app
+          libraries=$(otool -L "$app/Nearlane")
+          if grep nearlane_ffi <<< "$libraries"; then echo "::error::The app looks for its engine outside of itself"; exit 1; fi
+          mkdir Payload && cp -R "$app" Payload/
           zip -qry "Nearlane-${TAG#v}-ios.ipa" Payload
           gh release upload "$TAG" "Nearlane-${TAG#v}-macos-arm64.dmg" "Nearlane-${TAG#v}-ios.ipa" --clobber
 

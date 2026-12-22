@@ -93,10 +93,11 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_OBJC_BRIDGING_HEADER: iOS/Bridge.h
         HEADER_SEARCH_PATHS: "$(SRCROOT)/../../crates/nearlane-ffi/include"
-        LIBRARY_SEARCH_PATHS[sdk=iphoneos*]: "$(SRCROOT)/../../target/aarch64-apple-ios/release"
-        LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]: "$(SRCROOT)/../../target/aarch64-apple-ios-sim/release"
+        # By its path: `-l` prefers the dynamic library beside it, which would be missing on an iPhone.
+        ENGINE[sdk=iphoneos*]: "$(SRCROOT)/../../target/aarch64-apple-ios/release/libnearlane_ffi.a"
+        ENGINE[sdk=iphonesimulator*]: "$(SRCROOT)/../../target/aarch64-apple-ios-sim/release/libnearlane_ffi.a"
         EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
-        OTHER_LDFLAGS: ["-lnearlane_ffi", "-framework", "Security", "-framework", "SystemConfiguration"]
+        OTHER_LDFLAGS: ["$(ENGINE)", "-framework", "Security", "-framework", "SystemConfiguration"]
     dependencies:
       - target: Share-iOS
 
