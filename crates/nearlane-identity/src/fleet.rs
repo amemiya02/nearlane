@@ -432,8 +432,12 @@ impl FleetRoster {
 
     /// Take over the name that a trusted device gave itself.
     fn accept_name(&mut self, entry: &RosterEntryWire, device: SpkiHash) {
-        let known = self.members.get(&device).into_iter().chain(self.renamed.get(&device));
-        let newer = known.map(|known| known.added_at_ms).max().is_none_or(|known| entry.added_at_ms > known);
+        let mut known = self.members.get(&device).into_iter().chain(self.renamed.get(&device));
+        // On the same date, it counts more than an introduction, as in `name_of`.
+        let newer = known.all(|known| {
+            let introduced = known.introducer_spki_hash != device;
+            entry.added_at_ms > known.added_at_ms || introduced && entry.added_at_ms == known.added_at_ms
+        });
         let payload = roster_entry_sign_payload(&entry.spki_der, &entry.device_name, &device, entry.added_at_ms);
         if newer && verify_signature(&entry.spki_der, &payload, &entry.signature).is_ok() {
             let entry = FleetMember {
@@ -743,10 +747,15 @@ mod tests {
         let diff = c.apply_roster_update(&b.to_wire_update(), None);
         assert_eq!(c.name_of(&c.members[&b_key.spki_hash()]), "Studio");
         assert!(diff.added_members.is_empty());
+        // Even if it was introduced in the same millisecond.
+        b.rename_local(&b_key, "Attic".into());
+        c.members.get_mut(&b_key.spki_hash()).unwrap().added_at_ms = b.renamed[&b_key.spki_hash()].added_at_ms;
+        c.apply_roster_update(&b.to_wire_update(), None);
+        assert_eq!(c.name_of(&c.members[&b_key.spki_hash()]), "Attic");
         // And those that hear of the device only later.
         let mut late = FleetRoster::init_new(&DeviceKey::generate(), "late".into()).unwrap();
         late.apply_roster_update(&b.to_wire_update(), Some(b_key.spki_hash()));
-        assert_eq!(late.name_of(&late.members[&b_key.spki_hash()]), "Studio");
+        assert_eq!(late.name_of(&late.members[&b_key.spki_hash()]), "Attic");
     }
 
     #[test]
