@@ -83,17 +83,29 @@ jobs:
           $visitor = New-LocalUser visitor -Password $password
           Add-LocalGroupMember Users $visitor
           Copy-Item build/win-app C:/Users/Public/Nearlane -Recurse
-          Start-Process C:/Users/Public/Nearlane/Nearlane.exe -Credential ([pscredential]::new('visitor', $password)) -LoadUserProfile -WorkingDirectory C:/Users/Public
-          Start-Sleep 25
-          $errors = 'C:/Users/visitor/AppData/Local/nearlane/app-error.txt'
-          if (Test-Path $errors) {
-            Get-Content $errors
-            throw "Something went wrong in the app"
+          New-Item C:/Users/Public/Temp -ItemType Directory | Out-Null
+          $env:USERNAME = 'visitor'
+          $env:USERPROFILE = 'C:\Users\visitor'
+          $env:APPDATA = 'C:\Users\visitor\AppData\Roaming'
+          $env:LOCALAPPDATA = 'C:\Users\visitor\AppData\Local'
+          $env:TEMP = $env:TMP = 'C:\Users\Public\Temp'
+          $as = @{ Credential = [pscredential]::new('visitor', $password); WorkingDirectory = 'C:/Users/Public' }
+          try {
+            platforms/windows/look.ps1 C:/Users/Public/Nearlane/Nearlane.exe pictures/visitor.png -As $as.Credential
+            if (-not (Get-Process nearlaned -ErrorAction Ignore)) { throw "The service does not run" }
+            $apps = Get-ItemProperty "Registry::HKEY_USERS/$($visitor.SID)_Classes/AppUserModelId/*"
+            $apps | Format-List PSChildName, DisplayName, CustomActivator
+            if (-not ($apps | Where-Object { $_.DisplayName -eq 'Nearlane' -and $_.CustomActivator })) { throw "Nearlane has not registered for notifications" }
+          } catch {
+            Get-Process Nearlane, nearlaned -ErrorAction Ignore | Format-Table Id, Name, Responding, MainWindowTitle | Out-String | Write-Host
+            $service = Start-Process C:/Users/Public/Nearlane/nearlaned.exe -PassThru -RedirectStandardError service.txt @as
+            Start-Sleep 5
+            Write-Host "The service on its own, ended: $($service.HasExited) $($service.ExitCode)"
+            Get-Content service.txt | Write-Host
+            throw
+          } finally {
+            taskkill /f /im Nearlane.exe /im nearlaned.exe
           }
-          Get-Process Nearlane, nearlaned -IncludeUserName | Format-Table Name, UserName, Responding, MainWindowTitle
-          $apps = Get-ItemProperty "Registry::HKEY_USERS/$($visitor.SID)_Classes/AppUserModelId/*" -ErrorAction Continue
-          $apps | Format-List PSChildName, DisplayName, CustomActivator
-          if (-not ($apps | Where-Object { $_.DisplayName -eq 'Nearlane' -and $_.CustomActivator })) { throw "Nearlane has not registered for notifications" }
       - name: Every state of the interface opens
         if: ${{ !cancelled() }}
         timeout-minutes: 20
