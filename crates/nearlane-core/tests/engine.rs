@@ -361,6 +361,29 @@ async fn blocking_a_device_ends_its_pairing() {
     assert!(b.own_devices().is_empty());
 }
 
+/// The same, with the blocked device being the one that answers. It takes its time to say yes.
+#[tokio::test(flavor = "multi_thread")]
+async fn blocking_a_device_that_was_asked_ends_the_pairing() {
+    let (a, stranger) = (node("a").await, Stranger::new());
+    let port = stranger.endpoint.local_addr().unwrap().port();
+    a.call(Request::PairRequest { to: format!("127.0.0.1:{port}") }).await;
+    let connection = stranger.endpoint.accept().await.unwrap().await.unwrap();
+    let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+    let hello = read_envelope(&mut recv, MAX_CONTROL_FRAME_BYTES).await.unwrap().unwrap();
+    send.write_all(&WireFrame::decode(hello).unwrap().encode().unwrap()).await.unwrap();
+    a.attempt(PairingStatus::Comparing).await;
+    a.call(Request::PairConfirm).await;
+
+    let link = stranger.connect(&a).await;
+    link.send_offer(offer(1)).unwrap();
+    let id = a.approval().await.id;
+    a.call(Request::Answer { id, accept: false, block: true }).await;
+    let yes = PairConfirm { accepted: true, roster_update: None, presence_key: None };
+    send.write_all(&WireFrame::PairConfirm(yes).encode().unwrap()).await.unwrap();
+    a.pairing_is_over().await;
+    assert_eq!(a.own_devices(), []);
+}
+
 /// Own devices are accepted without a question. A stolen one must not use that to come back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_device_cannot_undo_its_removal_by_pairing() {

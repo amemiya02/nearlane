@@ -242,6 +242,8 @@ impl Engine {
         if device == self.key.spki_hash() || !label_fits(&route.label, &device) {
             return Err(TransportError::IdentityMismatch.into());
         }
+        let is_blocked = || self.state.lock().blocked.contains(&device);
+        let was_blocked = is_blocked();
         let (send, recv) = connection.open_bi().await.map_err(TransportError::from)?;
         let mut channel = Channel { connection: connection.clone(), send, recv };
         let mode = if route.invitation.is_some() { pair_mode::QR_PINNED } else { pair_mode::SAS_NUMERIC };
@@ -292,10 +294,14 @@ impl Engine {
         };
         let (PairConfirm { roster_update, presence_key, .. }, ()) = tokio::try_join!(accepted, confirmed)?;
         // If this person was first, nobody has looked since.
-        if route.invitation.is_none()
-            && let Some(lost) = connection.close_reason()
-        {
-            return Err(TransportError::from(lost).into());
+        if route.invitation.is_none() {
+            if let Some(lost) = connection.close_reason() {
+                return Err(TransportError::from(lost).into());
+            }
+            // Asking one that was blocked long ago is fine, blocking it meanwhile is a no.
+            if is_blocked() && !was_blocked {
+                return Err(refused());
+            }
         }
         self.change_roster(|roster| {
             let had_others = roster.active_members().count() > 1;
