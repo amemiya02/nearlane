@@ -12,4 +12,8 @@
       <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
     </windowsSettings>
   </application>
+  <!-- The Windows App SDK looks for this file by name, but does not come with it. Without this entry, Windows searches
+       all folders in PATH each time, and waits for those on the network that cannot be reached.
+       https://github.com/microsoft/WindowsAppSDK/issues/7039 -->
+  <file name="Microsoft.WindowsAppRuntime.Insights.Resource.dll" />
 </assembly>

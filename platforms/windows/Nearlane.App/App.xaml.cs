@@ -42,7 +42,7 @@ public partial class App : Application
         InitializeComponent();
     }
 
-    /// Keeps why the app ended, next to the data of the service. Windows itself only tells that it did.
+    /// Keeps what went wrong, next to the data of the service. When the app ends, Windows itself only tells that it did.
     public static void Note(string reason)
     {
         var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "nearlane");

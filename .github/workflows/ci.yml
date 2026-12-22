@@ -71,32 +71,58 @@ jobs:
         shell: pwsh
         run: |
           Copy-Item target/debug/nearlaned.exe build/win-app
-          $app = Start-Process build/win-app/Nearlane.exe -PassThru
-          Start-Sleep 20
-          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-          $picture = [System.Drawing.Bitmap]::new($screen.Width, $screen.Height)
-          [System.Drawing.Graphics]::FromImage($picture).CopyFromScreen($screen.Location, [System.Drawing.Point]::Empty, $screen.Size)
-          $picture.Save("$pwd/windows.png")
-          if ($app.HasExited) {
-            Get-Content "$env:LOCALAPPDATA/nearlane/app-error.txt" -ErrorAction Continue
-            throw "Nearlane ended with code $($app.ExitCode)"
-          }
+          New-Item pictures -ItemType Directory -Force | Out-Null
+          platforms/windows/look.ps1 build/win-app/Nearlane.exe pictures/published.png
           target/debug/nearlane.exe status
-      - name: What a debugger sees of the app
-        if: failure()
-        timeout-minutes: 6
+      - name: It also does without the rights of an administrator
         shell: pwsh
         run: |
-          $debugger = "${env:ProgramFiles(x86)}/Windows Kits/10/Debuggers/x64/cdb.exe"
-          if (-not (Test-Path $debugger) -or -not (Test-Path build/win-app/Nearlane.exe)) { exit 0 }
-          Set-Content commands.txt 'sxn eh', 'sxe -c "k 40; gn" e0434352', 'g', '.lastevent', 'k 60', '!analyze -v', 'q'
-          & $debugger -y "srv*$env:TEMP/symbols*https://msdl.microsoft.com/download/symbols" -cf commands.txt build/win-app/Nearlane.exe
+          # Only then, Windows lets it show notifications.
+          Get-Process Nearlane, nearlaned | Stop-Process
+          runas /machine:amd64 /trustlevel:0x20000 "$pwd\build\win-app\Nearlane.exe"
+          Start-Sleep 20
+          $errors = "$env:LOCALAPPDATA/nearlane/app-error.txt"
+          if (Test-Path $errors) {
+            Get-Content $errors
+            throw "Something went wrong in the app"
+          }
+          if (-not (Get-Process Nearlane -ErrorAction Ignore)) { throw "Nearlane does not run" }
+          target/debug/nearlane.exe status
+      - name: Every state of the interface opens
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          dotnet publish platforms/windows/Nearlane.App/Nearlane.App.csproj -c Debug -r win-x64 -p:Platform=x64 --self-contained true -o build/win-debug
+          New-Item pictures -ItemType Directory -Force | Out-Null
+          $failed = @()
+          function Look($name) {
+            Get-Process Nearlane, nearlaned -ErrorAction Ignore | Stop-Process
+            # The next one would only call the one that is still ending.
+            Start-Sleep 1
+            try { platforms/windows/look.ps1 build/win-debug/Nearlane.exe "pictures/$name.png" -Seconds 6 }
+            catch {
+              Write-Host "${name}: $_"
+              $script:failed += $name
+            }
+          }
+          foreach ($state in Get-ChildItem tests/ui-states/*.json) {
+            $env:NEARLANE_FIXTURE = $state.FullName
+            $env:NEARLANE_OPEN = $state.BaseName -like 'pair-*' ? 'pairing' : 'nothing'
+            Look $state.BaseName
+          }
+          $env:NEARLANE_FIXTURE = "$pwd/tests/ui-states/normal.json"
+          $env:NEARLANE_OPEN = 'settings'
+          Look settings
+          $env:NEARLANE_LANG = 'zh-CN'
+          $env:NEARLANE_DARK = '1'
+          Look settings-dark
+          if ($failed) { throw "These did not stay open: $failed" }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: windows-app
-          path: windows.png
+          path: pictures
           if-no-files-found: ignore
 
   apple:

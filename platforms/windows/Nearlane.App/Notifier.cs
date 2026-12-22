@@ -25,9 +25,10 @@ public sealed class Notifier
             manager.Register();
             works = true;
         }
-        catch (Exception)
+        catch (Exception error)
         {
             // Whatever the reason, the app is of use without them.
+            App.Note($"There are no notifications: {error}");
         }
     }
 
