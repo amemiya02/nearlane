@@ -53,10 +53,12 @@ async fn main() -> anyhow::Result<()> {
     // Bound first, so that a second instance ends before it touches anything.
     let server = Server::bind(&args.ipc_path.unwrap_or_else(default_endpoint))?;
     let engine = start(config).await?;
+    // Before anyone gets an answer. Whoever got one may ask for the end at once.
+    let stop = stop_requested()?;
     info!(port = engine.snapshot().this_device.port, "ready");
     tokio::select! {
         () = server.run(Arc::clone(&engine)) => {}
-        result = stop_requested() => result?,
+        () = stop => {}
     }
     info!("stopping");
     engine.shutdown().await;
@@ -77,25 +79,29 @@ async fn start(config: EngineConfig) -> Result<Arc<Engine>, ApiError> {
     }
 }
 
+/// Listens from now on, not only once it is awaited.
 #[cfg(unix)]
-async fn stop_requested() -> std::io::Result<()> {
+fn stop_requested() -> std::io::Result<impl Future<Output = ()>> {
     use tokio::signal::unix::{SignalKind, signal};
     let (mut interrupt, mut terminate) = (signal(SignalKind::interrupt())?, signal(SignalKind::terminate())?);
-    tokio::select! {
-        _ = interrupt.recv() => {}
-        _ = terminate.recv() => {}
-    }
-    Ok(())
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    })
 }
 
+/// Listens from now on, not only once it is awaited.
 #[cfg(windows)]
-async fn stop_requested() -> std::io::Result<()> {
+fn stop_requested() -> std::io::Result<impl Future<Output = ()>> {
     use tokio::signal::windows::{ctrl_c, ctrl_close, ctrl_shutdown};
     let (mut interrupt, mut close, mut shutdown) = (ctrl_c()?, ctrl_close()?, ctrl_shutdown()?);
-    tokio::select! {
-        _ = interrupt.recv() => {}
-        _ = close.recv() => {}
-        _ = shutdown.recv() => {}
-    }
-    Ok(())
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = close.recv() => {}
+            _ = shutdown.recv() => {}
+        }
+    })
 }

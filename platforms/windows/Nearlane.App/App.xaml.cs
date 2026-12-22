@@ -31,7 +31,7 @@ public partial class App : Application
             latest.Enqueue(e.Exception);
             if (latest.Count > 5) latest.Dequeue();
         };
-        UnhandledException += (_, e) => Note($"{e.Message}\n{e.Exception}\n\nThe latest errors, handled ones too:\n{string.Join("\n\n", latest)}");
+        UnhandledException += (_, e) => Note($"{e.Message}\n{e.Exception}\n\nThe latest errors, handled ones too:\n{string.Join("\n\n", latest.ToArray())}");
         IEngine engine = service;
 #if DEBUG
         if (Recording.Requested is { } recording) engine = recording;
@@ -46,7 +46,14 @@ public partial class App : Application
     public static void Note(string reason)
     {
         var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "nearlane");
-        try { File.WriteAllText(Path.Combine(Directory.CreateDirectory(folder).FullName, "app-error.txt"), $"{DateTimeOffset.Now:O}\n{reason}\n"); }
+        var file = new FileInfo(Path.Combine(folder, "app-error.txt"));
+        try
+        {
+            Directory.CreateDirectory(folder);
+            // Added to what is there, because an error at the next start would hide why the app ended before.
+            using var text = file is { Exists: true, Length: < 100_000 } ? file.AppendText() : file.CreateText();
+            text.WriteLine($"{DateTimeOffset.Now:O}\n{reason}\n");
+        }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
     }
 

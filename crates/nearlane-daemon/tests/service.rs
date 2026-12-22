@@ -232,7 +232,8 @@ fn it_goes_on_if_nobody_reads_its_log() {
     service.wait_until_ready();
     // SAFETY: the process is a child that has not been waited for.
     unsafe { libc::kill(service.process.id() as i32, libc::SIGTERM) };
-    assert!(service.process.wait().unwrap().success());
+    let status = service.process.wait().unwrap();
+    assert!(status.success(), "{status}");
 }
 
 #[cfg(unix)]

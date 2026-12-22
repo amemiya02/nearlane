@@ -86,6 +86,9 @@ jobs:
           Copy-Item build/win-app/* $stage -Recurse
           Copy-Item target/release/nearlaned.exe, LICENSE, README.md, README.zh-CN.md $stage
           Copy-Item target/release/nearlane.exe "$stage/cli"
+          platforms/windows/look.ps1 "$stage/Nearlane.exe" released.png
+          & "$stage/cli/nearlane.exe" status
+          Get-Process Nearlane, nearlaned | Stop-Process -PassThru | Wait-Process
           Compress-Archive -Path "$stage/*" -DestinationPath "$dist/Nearlane-$version-windows-x64.zip"
           choco install innosetup -y --no-progress
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" "/DSourceDir=$stage" "/DOutputDir=$dist" platforms/windows/installer/nearlane.iss

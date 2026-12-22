@@ -79,6 +79,7 @@ jobs:
         run: |
           # Only then, Windows lets it show notifications.
           Get-Process Nearlane, nearlaned | Stop-Process
+          Start-Sleep 1
           runas /machine:amd64 /trustlevel:0x20000 "$pwd\build\win-app\Nearlane.exe"
           Start-Sleep 20
           $errors = "$env:LOCALAPPDATA/nearlane/app-error.txt"
@@ -87,6 +88,8 @@ jobs:
             throw "Something went wrong in the app"
           }
           if (-not (Get-Process Nearlane -ErrorAction Ignore)) { throw "Nearlane does not run" }
+          $registered = Get-ItemProperty HKCU:/Software/Classes/AppUserModelId/* | Where-Object { $_.DisplayName -eq 'Nearlane' -and $_.CustomActivator }
+          if (-not $registered) { throw "Nearlane has not registered for notifications" }
           target/debug/nearlane.exe status
       - name: Every state of the interface opens
         if: ${{ !cancelled() }}

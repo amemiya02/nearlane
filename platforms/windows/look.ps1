@@ -1,8 +1,9 @@
-# Opens the app and takes a picture of the screen. If the app does not stay open, tells why and fails.
+# Opens the app and takes a picture of the screen. Fails if the app has an error or does not stay open, and tells why.
 param([Parameter(Mandatory)][string]$App, [Parameter(Mandatory)][string]$Picture, [int]$Seconds = 20)
 $ErrorActionPreference = 'Stop'
 
 $errors = "$env:LOCALAPPDATA/nearlane/app-error.txt"
+$start = Get-Date
 $process = Start-Process $App -PassThru
 Start-Sleep $Seconds
 
@@ -11,9 +12,16 @@ $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 $bitmap = [System.Drawing.Bitmap]::new($screen.Width, $screen.Height)
 [System.Drawing.Graphics]::FromImage($bitmap).CopyFromScreen($screen.Location, [System.Drawing.Point]::Empty, $screen.Size)
 $bitmap.Save([IO.Path]::GetFullPath($Picture, $pwd))
-if (-not $process.HasExited) { return }
 
-Get-Content $errors -ErrorAction Continue
+$process.Refresh()
+$news = Get-Item $errors -ErrorAction Ignore | Where-Object LastWriteTime -GT $start
+if ($news) { Get-Content $news }
+if (-not $process.HasExited) {
+    if ($news) { throw "$App has noted an error" }
+    if ($process.MainWindowHandle -eq 0 -or -not $process.Responding) { throw "$App shows no window that responds" }
+    return
+}
+
 # The errors of XAML itself are only in the memory of the app.
 $debugger = "${env:ProgramFiles(x86)}/Windows Kits/10/Debuggers/x64/cdb.exe"
 if (Test-Path $debugger) {
